@@ -1,0 +1,447 @@
+openapi: 3.0.3
+info:
+  title: AgriSmart Order History & Live Tracking API Contract
+  version: 1.0.0
+  description: >
+    Incremental OpenAPI 3.0 contract extending existing AgriSmart FastAPI order and payment
+    routers without breaking existing checkout, marketplace, or farmer endpoints.
+
+servers:
+  - url: http://127.0.0.1:8000
+    description: Local FastAPI server (ADB reverse / localhost)
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    OrderStatus:
+      type: string
+      enum:
+        - pending
+        - confirmed
+        - processing
+        - shipped
+        - delivered
+        - cancelled
+        - rejected
+
+    PaymentStatus:
+      type: string
+      enum:
+        - pending
+        - paid
+        - refund_pending
+        - refunded
+        - failed
+
+    OrderItemDetail:
+      type: object
+      required: [id, productName, quantity, unitPrice, subtotal]
+      properties:
+        id:
+          type: integer
+        productId:
+          type: integer
+          nullable: true
+        productName:
+          type: string
+        quantity:
+          type: number
+          format: float
+        unit:
+          type: string
+          default: kg
+        unitPrice:
+          type: number
+          format: float
+        subtotal:
+          type: number
+          format: float
+        primaryImage:
+          type: string
+          nullable: true
+
+    OrderTimelineStep:
+      type: object
+      required: [status, label, description, state]
+      properties:
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        label:
+          type: string
+          example: Processing Produce
+        description:
+          type: string
+          example: Farmer is sorting and packing your produce.
+        state:
+          type: string
+          enum: [completed, current, upcoming, terminated]
+        timestamp:
+          type: string
+          format: date-time
+          nullable: true
+        note:
+          type: string
+          nullable: true
+
+    CustomerOrderSummary:
+      type: object
+      required:
+        - id
+        - orderNumber
+        - totalAmount
+        - status
+        - paymentMethod
+        - paymentStatus
+        - createdAt
+        - items
+      properties:
+        id:
+          type: integer
+        orderNumber:
+          type: string
+          example: ORD-2026-8801
+        customerId:
+          type: integer
+        farmerId:
+          type: integer
+          nullable: true
+        farmerName:
+          type: string
+          nullable: true
+        totalAmount:
+          type: number
+          format: float
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        deliveryAddress:
+          type: string
+          nullable: true
+        paymentMethod:
+          type: string
+          example: UPI
+        paymentStatus:
+          $ref: '#/components/schemas/PaymentStatus'
+        cancellationReason:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderItemDetail'
+        timeline:
+          type: array
+          description: Optional in summary list (populated once timeline service is wired).
+          items:
+            $ref: '#/components/schemas/OrderTimelineStep'
+
+    CustomerOrderDetail:
+      allOf:
+        - $ref: '#/components/schemas/CustomerOrderSummary'
+        - type: object
+          required:
+            - timeline
+
+    CustomerCancelRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          nullable: true
+
+    AdminCancelRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 3
+          maxLength: 500
+          description: Mandatory non-whitespace cancellation reason (trimmed length >= 3).
+
+    FarmerOrderStatusUpdateRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        reason:
+          type: string
+          maxLength: 500
+          nullable: true
+          description: Mandatory (trimmed length >= 3) whenever an admin transitions status to cancelled via any route.
+
+    RefundConfirmRequest:
+      type: object
+      required: [orderId, providerRefundId]
+      properties:
+        orderId:
+          type: integer
+        providerRefundId:
+          type: string
+          minLength: 3
+          maxLength: 255
+          description: Verified non-whitespace refund transaction identifier from payment provider (trimmed length >= 3).
+        note:
+          type: string
+          nullable: true
+
+    ErrorEnvelope:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: string
+          description: Error reason returned by FastAPI HTTPException (400/401/403/404) and exception handlers (422/500).
+        success:
+          type: boolean
+          nullable: true
+          example: false
+        message:
+          type: string
+          nullable: true
+
+paths:
+  /api/customer/orders:
+    get:
+      summary: Get signed-in customer order history (newest first, with items)
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+            description: Optional filter (`all`, `active`, `delivered`, `cancelled`, `rejected`, or exact status)
+      responses:
+        '200':
+          description: Customer orders retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  count:
+                    type: integer
+                  orders:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CustomerOrderSummary'
+        '401':
+          description: Missing or invalid JWT token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/customer/orders/{id}:
+    get:
+      summary: Get single order details and live tracking timeline for signed-in customer
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Order detail and tracking timeline
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  order:
+                    $ref: '#/components/schemas/CustomerOrderDetail'
+        '403':
+          description: Order belongs to another customer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/customer/orders/{id}/cancel:
+    post:
+      summary: Cancel a customer-owned Pending order (request body optional)
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomerCancelRequest'
+      responses:
+        '200':
+          description: Pending order cancelled; paid UPI orders move to refund_pending, COD stays unrefunded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  order:
+                    $ref: '#/components/schemas/CustomerOrderDetail'
+        '400':
+          description: Order is no longer Pending (Confirmed or later cannot be cancelled by customer)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Order belongs to another customer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/farmer/orders/{id}/status:
+    put:
+      summary: Update order lifecycle status with strict role/transition enforcement
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FarmerOrderStatusUpdateRequest'
+      responses:
+        '200':
+          description: Order status updated and OrderStatusEvent recorded
+        '400':
+          description: Invalid state transition or missing mandatory admin cancellation reason
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Farmer does not own this order or lacks permission for requested transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/admin/orders/{id}/cancel:
+    post:
+      summary: Admin cancellation for Pending, Confirmed, or Processing orders with mandatory reason
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminCancelRequest'
+      responses:
+        '200':
+          description: Order cancelled by admin; paid orders move to refund_pending
+        '400':
+          description: Order is Shipped/Delivered/terminal or cancellation reason missing/whitespace
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Admin privileges required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/payments/refund/confirm:
+    post:
+      summary: Confirm refund settlement after verified payment provider confirmation
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundConfirmRequest'
+      responses:
+        '200':
+          description: Payment status transitioned from refund_pending to refunded
+        '400':
+          description: Order paymentStatus is not refund_pending or providerRefundId invalid/whitespace
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Admin privileges required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
