@@ -64,8 +64,11 @@ def get_optional_current_user(
 
 
 def require_role(roles: list[str]):
+    allowed = {r.strip().lower() for r in roles if r and r.strip()}
+
     def role_checker(current_user: User = Depends(get_current_user)):
-        if current_user.role not in roles and current_user.role != "admin":
+        user_role = (current_user.role or "").strip().lower()
+        if user_role not in allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Forbidden: Requires one of the following roles: {', '.join(roles)}",
@@ -75,7 +78,7 @@ def require_role(roles: list[str]):
 
 
 def require_admin(current_user: User = Depends(get_current_user)):
-    if current_user.role != "admin":
+    if (current_user.role or "").strip().lower() != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin privileges required.",

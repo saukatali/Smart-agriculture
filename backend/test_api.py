@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -123,11 +124,17 @@ def test_legacy_migration_upgrade() -> None:
         ))
         conn.execute(text(
             "INSERT INTO `orders` (`id`, `orderNumber`, `customerId`, `farmerId`, `totalAmount`, `status`, `paymentMethod`, `paymentStatus`) "
-            "VALUES (10, 'ORD-OLD-10', 3, 1, 200, 'confirmed', 'UPI', 'paid')"
+            "VALUES (10, 'ORD-OLD-10', 3, 1, 200, 'confirmed', 'UPI', 'paid'), "
+            "(11, 'ORD-OLD-11', 3, 1, 150, 'confirmed', 'UPI', 'paid')"
         ))
         conn.execute(text(
             "INSERT INTO `order_items` (`id`, `orderId`, `productId`, `productName`, `quantity`, `price`, `total`) "
             "VALUES (1, 10, 4, 'Organic Tomatoes', 5, 40, 200)"
+        ))
+        conn.execute(text(
+            "INSERT INTO `payments` (`id`, `orderId`, `paymentId`, `amount`, `currency`, `status`, `method`) "
+            "VALUES (1, 10, NULL, 200, 'INR', 'paid', 'UPI'), "
+            "(2, 11, 'pay_legacy_11', 150, 'INR', 'paid', 'UPI')"
         ))
 
     ensure_order_tracking_columns(engine)
@@ -147,10 +154,55 @@ def test_legacy_migration_upgrade() -> None:
     assert "refund_pending" in set(pay_cols["status"].enums)
     assert {"refundId", "refundActorUserId", "refundNote", "refundConfirmedAt"}.issubset(set(pay_cols))
 
+    pay_indexes = insp.get_indexes("payments")
+    unique_single_cols = {
+        idx["column_names"][0]
+        for idx in pay_indexes
+        if idx.get("unique") and len(idx.get("column_names") or []) == 1
+    }
+    assert {"paymentId", "refundId"}.issubset(unique_single_cols), (
+        f"Expected unique indexes on paymentId and refundId, got: {pay_indexes}"
+    )
+
     with engine.connect() as conn:
         row = conn.execute(text("SELECT `unitPrice`, `subtotal` FROM `order_items` WHERE `id` = 1")).fetchone()
         assert float(row[0]) == 40.0 and float(row[1]) == 200.0
-    print(" -> Legacy pre-T005 schema upgrade & data preservation (isolated): OK")
+        pay_rows = conn.execute(text("SELECT `id`, `paymentId`, `amount` FROM `payments` ORDER BY `id` ASC")).fetchall()
+        assert len(pay_rows) == 2 and pay_rows[0][1] is None and pay_rows[1][1] == "pay_legacy_11"
+
+    # Verify duplicate existing non-NULL paymentId aborts safely WITHOUT deleting or altering data
+    _reset_isolated_test_db()
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE `payments` ("
+            "`id` INT AUTO_INCREMENT PRIMARY KEY, "
+            "`orderId` INT NOT NULL, "
+            "`paymentId` VARCHAR(255) DEFAULT NULL, "
+            "`amount` FLOAT NOT NULL DEFAULT 0, "
+            "`currency` VARCHAR(10) DEFAULT 'INR', "
+            "`status` ENUM('pending', 'completed', 'paid', 'refunded', 'failed') NOT NULL DEFAULT 'pending', "
+            "`method` VARCHAR(50) DEFAULT 'UPI'"
+            ") ENGINE=InnoDB"
+        ))
+        conn.execute(text(
+            "INSERT INTO `payments` (`id`, `orderId`, `paymentId`, `amount`, `status`, `method`) "
+            "VALUES (1, 10, 'pay_dup_conflict', 100, 'paid', 'UPI'), "
+            "(2, 11, 'pay_dup_conflict', 100, 'paid', 'UPI')"
+        ))
+
+    dup_blocked = False
+    try:
+        ensure_order_tracking_columns(engine)
+    except RuntimeError as exc:
+        dup_blocked = True
+        assert "pay_dup_conflict" in str(exc) and "1,2" in str(exc).replace(" ", "")
+    assert dup_blocked, "Migration must stop safely when duplicate paymentId rows exist!"
+
+    with engine.connect() as conn:
+        preserved = conn.execute(text("SELECT `id`, `paymentId` FROM `payments` ORDER BY `id` ASC")).fetchall()
+        assert len(preserved) == 2 and preserved[0][1] == "pay_dup_conflict" and preserved[1][1] == "pay_dup_conflict"
+
+    print(" -> Legacy pre-T005 schema upgrade, unique indexes & duplicate-stop guard (isolated): OK")
 
 
 print("==================================================")
@@ -163,7 +215,10 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.main import app  # noqa: E402
 from app.database.connection import SessionLocal  # noqa: E402
 from app.models.order import Order, OrderItem, OrderStatusEvent  # noqa: E402
+from app.models.cart import CartItem  # noqa: E402
+from app.models.notification import Notification  # noqa: E402
 from app.models.payment import Payment  # noqa: E402
+from app.models.product import Product  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.core.security import create_access_token, get_password_hash  # noqa: E402
 
@@ -266,12 +321,40 @@ def test_suite():
         assert client.get("/api/farmer/sales-history", headers=farmer_headers).status_code == 200
         assert client.get("/api/farmer/products", headers=farmer_headers).status_code == 200
         assert client.get("/api/farmer/orders", headers=farmer_headers).status_code == 200
-        # Admin cannot query farmer-scoped orders or farmer status route
-        assert client.get("/api/farmer/orders", headers=admin_headers).status_code == 403
-        # Product ownership enforcement on Farmer #1 vs Farmer #2 productId=7
+
+        # Farmer creates, updates, and deletes their own product
+        f_prod_res = client.post(
+            "/api/farmer/products",
+            headers=farmer_headers,
+            json={
+                "categoryId": 1,
+                "name": "Temp Test Chili",
+                "pricePerKg": 95.0,
+                "availableQuantity": 50.0,
+                "unit": "kg",
+                "qualityGrade": "Grade A",
+            },
+        )
+        assert f_prod_res.status_code == 201, f"Farmer product create failed: {f_prod_res.text}"
+        f1_temp_prod_id = f_prod_res.json()["product"]["id"]
+        assert client.put(f"/api/farmer/products/{f1_temp_prod_id}", headers=farmer_headers, json={"pricePerKg": 100.0}).status_code == 200
+
+        # Admin and customer users MUST be denied (403) on EVERY farmer-only endpoint
+        for denied_headers in (admin_headers, customer_headers):
+            assert client.get("/api/farmer/dashboard", headers=denied_headers).status_code == 403
+            assert client.get("/api/farmer/sales-history", headers=denied_headers).status_code == 403
+            assert client.get("/api/farmer/products", headers=denied_headers).status_code == 403
+            assert client.post("/api/farmer/products", headers=denied_headers, json={"categoryId": 1, "name": "Blocked", "pricePerKg": 10.0, "availableQuantity": 5.0}).status_code == 403
+            assert client.put(f"/api/farmer/products/{f1_temp_prod_id}", headers=denied_headers, json={"pricePerKg": 5.0}).status_code == 403
+            assert client.delete(f"/api/farmer/products/{f1_temp_prod_id}", headers=denied_headers).status_code == 403
+            assert client.get("/api/farmer/orders", headers=denied_headers).status_code == 403
+            assert client.put("/api/farmer/orders/1/status", headers=denied_headers, json={"status": "confirmed"}).status_code == 403
+
+        # Farmer #1 can delete their own product, but cannot update/delete Farmer #2's productId=7
+        assert client.delete(f"/api/farmer/products/{f1_temp_prod_id}", headers=farmer_headers).status_code == 200
         assert client.put("/api/farmer/products/7", headers=farmer_headers, json={"pricePerKg": 99.0}).status_code == 403
         assert client.delete("/api/farmer/products/7", headers=farmer_headers).status_code == 403
-        print(" -> Farmer endpoints & product ownership guard (403): OK")
+        print(" -> Strict farmer-only authorization (admin/customer 403) & ownership guard: OK")
 
         # 4. Customer Endpoints & Multi-Farmer Cart Guard
         print("\n[4/8] Testing Customer Marketplace, Multi-Farmer Guard & Orders...")
@@ -346,9 +429,15 @@ def test_suite():
         # 8. Order History, Authorization Matrix, Payment Sync & Refund Safety
         print("\n[8/8] Testing Authorization Matrix, Transitions, Cancellations & Refund Safety...")
 
-        # 8a. Cross-customer isolation
+        # 8a. Cross-customer & customer-cancel authorization matrix
         assert client.get(f"/api/customer/orders/{farmer2_order_id}", headers=farmer_headers).status_code == 403
         assert client.post(f"/api/customer/orders/{farmer2_order_id}/cancel", headers=farmer_headers).status_code == 403
+
+        # Assigned farmer #1 MUST NOT cancel a Farmer #1 order via customer endpoint
+        cust_cancel_auth_order = _create_direct_order(customer_headers, product_id=4, farmer_id=1, payment_method="COD")
+        cust_cancel_auth_id = cust_cancel_auth_order["id"]
+        assert client.post(f"/api/customer/orders/{cust_cancel_auth_id}/cancel", headers=farmer_headers).status_code == 403
+        assert client.post(f"/api/customer/orders/{cust_cancel_auth_id}/cancel", headers=admin_headers).status_code == 403
 
         # 8b. Cross-farmer ownership check & unassigned farmerId=None rejection
         assert client.put(f"/api/farmer/orders/{farmer2_order_id}/status", headers=farmer_headers, json={"status": "confirmed"}).status_code == 403
@@ -366,6 +455,13 @@ def test_suite():
                 paymentStatus="pending",
             )
             db.add(orphan_order)
+            other_customer = User(
+                name="Other Customer",
+                email=f"other.customer.{int(time.time())}@agrismart.com",
+                password=get_password_hash("Pass@123"),
+                role="customer",
+            )
+            db.add(other_customer)
             unknown_user = User(
                 name="Unknown Role",
                 email=f"unknown.{int(time.time())}@agrismart.com",
@@ -375,16 +471,27 @@ def test_suite():
             db.add(unknown_user)
             db.commit()
             db.refresh(orphan_order)
+            db.refresh(other_customer)
             db.refresh(unknown_user)
             orphan_id = orphan_order.id
+            other_cust_token = create_access_token({"id": other_customer.id, "role": other_customer.role})
+            other_cust_headers = {"Authorization": f"Bearer {other_cust_token}"}
             unknown_token = create_access_token({"id": unknown_user.id, "role": unknown_user.role})
             unknown_headers = {"Authorization": f"Bearer {unknown_token}"}
         finally:
             db.close()
 
+        # Another customer and unknown role cannot cancel customer #1's pending order
+        assert client.post(f"/api/customer/orders/{cust_cancel_auth_id}/cancel", headers=other_cust_headers).status_code == 403
+        assert client.post(f"/api/customer/orders/{cust_cancel_auth_id}/cancel", headers=unknown_headers).status_code == 403
+        # Owning customer CAN cancel their own pending order
+        cust_cancel_ok = client.post(f"/api/customer/orders/{cust_cancel_auth_id}/cancel", headers=customer_headers)
+        assert cust_cancel_ok.status_code == 200
+        assert cust_cancel_ok.json()["order"]["status"] == "cancelled"
+
         assert client.put(f"/api/farmer/orders/{orphan_id}/status", headers=farmer_headers, json={"status": "confirmed"}).status_code == 403
         assert client.put(f"/api/orders/{orphan_id}/status", headers=unknown_headers, json={"status": "cancelled"}).status_code == 403
-        print(" -> Cross-user, cross-farmer, farmerId=None, and unknown-role rejections (403): OK")
+        print(" -> Cross-user, cross-farmer, farmer-on-customer-route, farmerId=None, and unknown-role rejections (403): OK")
 
         # 8c. Role boundaries on status routes: Admins blocked from farmer/generic status routes & fulfillment advances
         f1_order = _create_direct_order(customer_headers, product_id=4, farmer_id=1, payment_method="cod")
@@ -493,18 +600,55 @@ def test_suite():
             assert cap_res.status_code == 200, f"Verified capture webhook failed: {cap_res.text}"
             assert cap_res.json()["order"]["paymentStatus"] == "paid"
             assert cap_res.json()["payment"]["paymentId"] == "pay_upi_live_001"
+            assert cap_res.json().get("duplicate") is False
+
+            # Exact duplicate capture replay (same orderId + same paymentId) -> HTTP 200 idempotent ACK, zero duplicate Payment/Notification
+            dup_cap_res = client.post(
+                "/api/payments/webhook/capture",
+                content=capture_payload_ok,
+                headers={"Content-Type": "application/json", "X-Provider-Signature": _sign(capture_payload_ok)},
+            )
+            assert dup_cap_res.status_code == 200, f"Exact duplicate capture should return 200 ACK, got {dup_cap_res.text}"
+            assert dup_cap_res.json()["duplicate"] is True
+            assert dup_cap_res.json()["order"]["paymentStatus"] == "paid"
             db = SessionLocal()
             try:
                 assert db.query(Payment).filter(Payment.orderId == upi_id).count() == 1
+                cap_notifs = (
+                    db.query(Notification)
+                    .filter(
+                        Notification.userId == customer_data["user"]["id"],
+                        Notification.type == "payment",
+                        Notification.message.contains("pay_upi_live_001"),
+                    )
+                    .count()
+                )
+                assert cap_notifs == 1, f"Expected 1 capture notification, got {cap_notifs}"
             finally:
                 db.close()
 
-            # Duplicate replay (same paymentId / already paid order / paymentId on another order) -> 409
-            assert client.post("/api/payments/webhook/capture", content=capture_payload_ok, headers={"Content-Type": "application/json", "X-Provider-Signature": _sign(capture_payload_ok)}).status_code == 409
+            # Conflicting capture webhook (different paymentId on already-paid order, or paymentId reused on another order) -> 409
             diff_pid = json.dumps({"orderId": upi_id, "providerPaymentId": "pay_upi_live_002", "amount": 80.0, "currency": "INR", "status": "captured"}).encode("utf-8")
             assert client.post("/api/payments/webhook/capture", content=diff_pid, headers={"Content-Type": "application/json", "X-Provider-Signature": _sign(diff_pid)}).status_code == 409
             cross_pid = json.dumps({"orderId": second_upi_id, "providerPaymentId": "pay_upi_live_001", "amount": 80.0, "currency": "INR", "status": "captured"}).encode("utf-8")
             assert client.post("/api/payments/webhook/capture", content=cross_pid, headers={"Content-Type": "application/json", "X-Provider-Signature": _sign(cross_pid)}).status_code == 409
+
+            # Concurrent duplicate capture webhook test -> single Payment record & single Notification
+            conc_order_id = _create_direct_order(customer_headers, product_id=4, farmer_id=1, payment_method="UPI")["id"]
+            conc_payload = json.dumps({"orderId": conc_order_id, "providerPaymentId": "pay_upi_conc_001", "amount": 80.0, "currency": "INR", "status": "captured"}).encode("utf-8")
+            conc_headers = {"Content-Type": "application/json", "X-Provider-Signature": _sign(conc_payload)}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_a = pool.submit(client.post, "/api/payments/webhook/capture", content=conc_payload, headers=conc_headers)
+                f_b = pool.submit(client.post, "/api/payments/webhook/capture", content=conc_payload, headers=conc_headers)
+                r_a, r_b = f_a.result(), f_b.result()
+            assert r_a.status_code == 200 and r_b.status_code == 200
+            assert sorted([r_a.json().get("duplicate"), r_b.json().get("duplicate")]) == [False, True]
+            db = SessionLocal()
+            try:
+                assert db.query(Payment).filter(Payment.orderId == conc_order_id).count() == 1
+                assert db.query(Notification).filter(Notification.type == "payment", Notification.message.contains("pay_upi_conc_001")).count() == 1
+            finally:
+                db.close()
 
             # Failed payment capture webhook sets 'failed' (not 'paid')
             fail_cap = json.dumps({"orderId": failed_upi_id, "providerPaymentId": "pay_fail_001", "amount": 80.0, "currency": "INR", "status": "failed"}).encode("utf-8")
@@ -576,9 +720,46 @@ def test_suite():
             assert hook_ok.json()["payment"]["status"] == "refunded"
             assert hook_ok.json()["payment"]["paymentId"] == "pay_upi_live_001"
             assert hook_ok.json()["payment"]["refundId"] == "rfnd_manual_987654"
+            assert hook_ok.json().get("duplicate") is False
+
+            # Exact duplicate refund webhook replay -> HTTP 200 idempotent ACK, zero duplicate Payment/Notification
+            hook_dup = client.post(
+                "/api/payments/webhook/refund",
+                content=webhook_payload,
+                headers={"Content-Type": "application/json", "X-Provider-Signature": good_sig},
+            )
+            assert hook_dup.status_code == 200, f"Exact duplicate refund webhook should return 200 ACK, got {hook_dup.text}"
+            assert hook_dup.json()["duplicate"] is True
+            assert hook_dup.json()["order"]["paymentStatus"] == "refunded"
+
+            # Duplicate capture webhook even AFTER refund settled still returns safe 200 ACK without downgrading refund state
+            late_cap_sig = hmac.new(b"isolated_test_webhook_secret", capture_payload_ok, hashlib.sha256).hexdigest()
+            late_cap = client.post(
+                "/api/payments/webhook/capture",
+                content=capture_payload_ok,
+                headers={"Content-Type": "application/json", "X-Provider-Signature": late_cap_sig},
+            )
+            assert late_cap.status_code == 200 and late_cap.json()["duplicate"] is True
+            assert late_cap.json()["order"]["paymentStatus"] == "refunded"
+
+            # Conflicting refundId on already-refunded order -> 409
+            conflict_rfnd = json.dumps({"orderId": upi_id, "providerRefundId": "rfnd_other_999", "status": "refunded"}).encode("utf-8")
+            conflict_rfnd_sig = hmac.new(b"isolated_test_webhook_secret", conflict_rfnd, hashlib.sha256).hexdigest()
+            assert client.post(
+                "/api/payments/webhook/refund",
+                content=conflict_rfnd,
+                headers={"Content-Type": "application/json", "X-Provider-Signature": conflict_rfnd_sig},
+            ).status_code == 409
+
+            db = SessionLocal()
+            try:
+                assert db.query(Payment).filter(Payment.orderId == upi_id).count() == 1
+                assert db.query(Notification).filter(Notification.userId == customer_data["user"]["id"], Notification.type == "payment", Notification.message.contains("rfnd_manual_987654")).count() == 1
+            finally:
+                db.close()
         finally:
             settings.PAYMENT_GATEWAY_WEBHOOK_SECRET = prev_secret
-        print(" -> Pending UPI, capture webhook validation/dedup, 501 refund & signed refund webhook: OK")
+        print(" -> Pending UPI, idempotent capture/refund webhooks, concurrency & 501 refund safety: OK")
 
         # 8g. Admin cancel Confirmed captured UPI order (reason required) & Shipped cutoff
         adm_id = _create_direct_order(customer_headers, product_id=4, farmer_id=1, payment_method="UPI")["id"]
@@ -604,6 +785,7 @@ def test_suite():
         ship_id = _create_direct_order(customer_headers, product_id=4, farmer_id=1, payment_method="COD")["id"]
         for st in ["confirmed", "processing", "shipped"]:
             assert client.put(f"/api/farmer/orders/{ship_id}/status", headers=farmer_headers, json={"status": st}).status_code == 200
+        assert client.post(f"/api/customer/orders/{ship_id}/cancel", headers=customer_headers).status_code == 400
         assert client.post(f"/api/admin/orders/{ship_id}/cancel", headers=admin_headers, json={"reason": "Too late"}).status_code == 400
         print(" -> Admin cancellation & Shipped cutoff: OK")
 
@@ -642,6 +824,245 @@ def test_suite():
 
         r = client.get("/api/customer/orders?status=delivered", headers=customer_headers)
         assert r.status_code == 200 and all(o["status"] == "delivered" for o in r.json()["orders"])
+
+        # 8i. Admin GMV calculation excludes cancelled/rejected, has no ₹84.2L fallback, and returns 0 on zero eligible orders
+        db = SessionLocal()
+        try:
+            all_orders = db.query(Order).all()
+            expected_gmv = round(
+                sum(
+                    float(o.totalAmount or 0.0)
+                    for o in all_orders
+                    if (o.status or "").lower() not in ("cancelled", "rejected")
+                ),
+                2,
+            )
+            has_cancelled = any((o.status or "").lower() == "cancelled" for o in all_orders)
+            has_rejected = any((o.status or "").lower() == "rejected" for o in all_orders)
+            assert has_cancelled and has_rejected and expected_gmv > 0
+        finally:
+            db.close()
+
+        gmv_kpis = client.get("/api/admin/dashboard", headers=admin_headers).json()["kpis"]
+        assert gmv_kpis["grossMerchandiseValue"] != "₹84.2L"
+        assert round(float(gmv_kpis["grossMerchandiseValueRaw"]), 2) == expected_gmv
+
+        db = SessionLocal()
+        try:
+            db.add_all([
+                Order(
+                    orderNumber=f"ORD-GMV-CAN-{int(time.time())}",
+                    customerId=customer_data["user"]["id"],
+                    farmerId=1,
+                    totalAmount=500.0,
+                    status="cancelled",
+                    paymentMethod="COD",
+                    paymentStatus="pending",
+                ),
+                Order(
+                    orderNumber=f"ORD-GMV-REJ-{int(time.time())}",
+                    customerId=customer_data["user"]["id"],
+                    farmerId=1,
+                    totalAmount=700.0,
+                    status="rejected",
+                    paymentMethod="COD",
+                    paymentStatus="pending",
+                ),
+                Order(
+                    orderNumber=f"ORD-GMV-ELG-{int(time.time())}",
+                    customerId=customer_data["user"]["id"],
+                    farmerId=1,
+                    totalAmount=320.0,
+                    status="delivered",
+                    paymentMethod="COD",
+                    paymentStatus="pending",
+                ),
+            ])
+            db.commit()
+        finally:
+            db.close()
+
+        gmv_after_kpis = client.get("/api/admin/dashboard", headers=admin_headers).json()["kpis"]
+        assert round(float(gmv_after_kpis["grossMerchandiseValueRaw"]), 2) == round(expected_gmv + 320.0, 2)
+
+        # Verify zero GMV when isolated agrismart_test has 0 orders or only cancelled/rejected orders
+        assert_safe_test_database()
+        db = SessionLocal()
+        try:
+            db.query(Payment).delete()
+            db.query(Order).delete()
+            db.commit()
+        finally:
+            db.close()
+
+        empty_gmv_kpis = client.get("/api/admin/dashboard", headers=admin_headers).json()["kpis"]
+        assert float(empty_gmv_kpis["grossMerchandiseValueRaw"]) == 0.0
+        assert empty_gmv_kpis["grossMerchandiseValue"] == "₹0"
+
+        db = SessionLocal()
+        try:
+            db.add_all([
+                Order(
+                    orderNumber=f"ORD-ZERO-CAN-{int(time.time())}",
+                    customerId=customer_data["user"]["id"],
+                    farmerId=1,
+                    totalAmount=900.0,
+                    status="cancelled",
+                    paymentMethod="COD",
+                    paymentStatus="pending",
+                ),
+                Order(
+                    orderNumber=f"ORD-ZERO-REJ-{int(time.time())}",
+                    customerId=customer_data["user"]["id"],
+                    farmerId=1,
+                    totalAmount=650.0,
+                    status="rejected",
+                    paymentMethod="COD",
+                    paymentStatus="pending",
+                ),
+            ])
+            db.commit()
+        finally:
+            db.close()
+
+        only_terminated_kpis = client.get("/api/admin/dashboard", headers=admin_headers).json()["kpis"]
+        assert float(only_terminated_kpis["grossMerchandiseValueRaw"]) == 0.0
+        assert only_terminated_kpis["grossMerchandiseValue"] == "₹0"
+        print(" -> Admin GMV excludes cancelled/rejected, no ₹84.2L fallback, returns 0 on empty: OK")
+
+        # 8j. Server-side price & quantity integrity (directItem & cart checkout)
+        tamper_res = client.post(
+            "/api/customer/checkout",
+            headers=customer_headers,
+            json={
+                "deliveryAddress": "Tamper Check Addr",
+                "paymentMethod": "UPI",
+                "directItem": {
+                    "productId": 4,
+                    "productName": "Forged Name",
+                    "quantity": 2.0,
+                    "price": 1.0,
+                    "unitPrice": 0.01,
+                    "subtotal": 1.0,
+                    "farmerId": 2,
+                },
+            },
+        )
+        assert tamper_res.status_code == 201, f"Direct checkout with DB product failed: {tamper_res.text}"
+        tamper_order = tamper_res.json()["order"]
+        # DB productId=4 has pricePerKg=40.0, farmerId=1 -> 2 * 40.0 = 80.0
+        assert float(tamper_order["totalAmount"]) == 80.0
+        assert int(tamper_order["farmerId"]) == 1
+        tamper_detail = client.get(f"/api/customer/orders/{tamper_order['id']}", headers=customer_headers).json()["order"]
+        assert tamper_detail["items"][0]["unitPrice"] == 40.0 and tamper_detail["items"][0]["subtotal"] == 80.0
+
+        # Invalid/zero/negative/excessive quantities and missing/unavailable product rejections
+        for bad_qty in (0, -2):
+            assert client.post("/api/customer/checkout", headers=customer_headers, json={"paymentMethod": "COD", "directItem": {"productId": 4, "quantity": bad_qty, "price": 40.0}}).status_code == 422
+        assert client.post("/api/customer/checkout", headers=customer_headers, json={"paymentMethod": "COD", "directItem": {"productId": 4, "quantity": 999999.0}}).status_code == 400
+        assert client.post("/api/customer/checkout", headers=customer_headers, json={"paymentMethod": "COD", "directItem": {"productId": 999999, "quantity": 1.0, "price": 10.0}}).status_code == 400
+
+        # Stale/tampered CartItem.price in DB cannot lower cart checkout total
+        client.post("/api/customer/cart", headers=customer_headers, json={"productId": 4, "quantity": 3.0})
+        db = SessionLocal()
+        try:
+            ci = db.query(CartItem).filter(CartItem.userId == customer_data["user"]["id"], CartItem.productId == 4).first()
+            ci.price = 0.01
+            db.commit()
+        finally:
+            db.close()
+        cart_tamper_res = client.post("/api/customer/checkout", headers=customer_headers, json={"paymentMethod": "COD"})
+        assert cart_tamper_res.status_code == 201
+        assert float(cart_tamper_res.json()["order"]["totalAmount"]) == 120.0  # 3 * 40.0
+
+        # Unavailable product rejected
+        db = SessionLocal()
+        try:
+            unavail_prod = Product(farmerId=1, categoryId=1, name="Off Season Crop", pricePerKg=50.0, availableQuantity=10.0, isAvailable=False)
+            db.add(unavail_prod)
+            db.commit()
+            db.refresh(unavail_prod)
+            unavail_pid = unavail_prod.id
+        finally:
+            db.close()
+        assert client.post("/api/customer/checkout", headers=customer_headers, json={"paymentMethod": "COD", "directItem": {"productId": unavail_pid, "quantity": 1.0}}).status_code == 400
+        print(" -> Server-side pricing, stock & quantity checks (direct & cart): OK")
+
+        # 8k. Deleted product in cart + legacy mixed-farmer order isolation
+        db = SessionLocal()
+        try:
+            temp_del_prod = Product(farmerId=2, categoryId=1, name="Deleted Soon", pricePerKg=55.0, availableQuantity=10.0, isAvailable=True)
+            db.add(temp_del_prod)
+            db.commit()
+            db.refresh(temp_del_prod)
+            orphan_ci = CartItem(userId=customer_data["user"]["id"], productId=temp_del_prod.id, quantity=2.0, price=55.0)
+            db.add(orphan_ci)
+            db.commit()
+            db.refresh(orphan_ci)
+            orphan_ci_id = orphan_ci.id
+            # Simulate deleted product reference in legacy cart_items table (without cascade deletion)
+            db.execute(text("SET FOREIGN_KEY_CHECKS=0"))
+            db.execute(text("DELETE FROM `products` WHERE `id` = :pid"), {"pid": temp_del_prod.id})
+            db.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+            db.commit()
+        finally:
+            db.close()
+
+        cart_snapshot = client.get("/api/customer/cart", headers=customer_headers).json()
+        missing_row = next(itm for itm in cart_snapshot["items"] if itm["id"] == orphan_ci_id)
+        assert missing_row["farmerId"] is None, f"Must not assign fake farmerId=1 on deleted product: {missing_row}"
+        assert missing_row["isMissing"] is True
+        del_cart_checkout = client.post("/api/customer/checkout", headers=customer_headers, json={"paymentMethod": "COD"})
+        assert del_cart_checkout.status_code == 400
+        assert client.delete(f"/api/customer/cart/{orphan_ci_id}", headers=customer_headers).status_code == 200
+
+        # Simulate legacy mixed-farmer order rows (both order_items & itemsJson-only) assigned to farmerId=1
+        db = SessionLocal()
+        try:
+            mixed_legacy_1 = Order(
+                orderNumber=f"ORD-MIXED-1-{int(time.time())}",
+                customerId=customer_data["user"]["id"],
+                farmerId=1,
+                totalAmount=220.0,
+                status="confirmed",
+                paymentMethod="COD",
+                paymentStatus="pending",
+            )
+            mixed_legacy_json = Order(
+                orderNumber=f"ORD-MIXED-2-{int(time.time())}",
+                customerId=customer_data["user"]["id"],
+                farmerId=1,
+                totalAmount=220.0,
+                status="pending",
+                paymentMethod="COD",
+                paymentStatus="pending",
+                itemsJson=json.dumps([
+                    {"productId": 4, "productName": "Organic Tomatoes", "quantity": 4, "unitPrice": 40, "subtotal": 160},
+                    {"productId": 7, "productName": "Groundnuts", "quantity": 1, "unitPrice": 60, "subtotal": 60},
+                ]),
+            )
+            db.add_all([mixed_legacy_1, mixed_legacy_json])
+            db.commit()
+            db.refresh(mixed_legacy_1)
+            db.refresh(mixed_legacy_json)
+            db.add_all([
+                OrderItem(orderId=mixed_legacy_1.id, productId=4, productName="Organic Tomatoes", quantity=4.0, unitPrice=40.0, subtotal=160.0),
+                OrderItem(orderId=mixed_legacy_1.id, productId=7, productName="Groundnuts", quantity=1.0, unitPrice=60.0, subtotal=60.0),
+            ])
+            db.commit()
+            m1_id, m2_id = mixed_legacy_1.id, mixed_legacy_json.id
+        finally:
+            db.close()
+
+        f1_orders = client.get("/api/farmer/orders", headers=farmer_headers).json()["orders"]
+        for oid in (m1_id, m2_id):
+            row = next(o for o in f1_orders if o["id"] == oid)
+            assert len(row["items"]) == 1
+            assert row["items"][0]["productId"] == 4
+            assert row["items"][0]["productName"] == "Organic Tomatoes"
+            assert all(itm["productId"] != 7 and itm["productName"] != "Groundnuts" for itm in row["items"])
+            assert float(row["totalAmount"]) == 160.0
+        print(" -> Deleted cart product guard & legacy mixed-farmer item isolation: OK")
 
         print("\n==================================================")
         print(f"  ALL FASTAPI TESTS PASSED ON {settings.effective_db_name}!")

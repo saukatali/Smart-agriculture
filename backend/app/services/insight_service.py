@@ -123,10 +123,18 @@ class InsightService:
     @staticmethod
     def get_admin_metrics(db: Session) -> dict:
         total_users = db.query(User).count()
-        total_gmv = db.query(func.coalesce(func.sum(Order.totalAmount), 0)).scalar() or 0.0
+        gmv_result = db.query(func.coalesce(func.sum(Order.totalAmount), 0)).filter(
+            func.coalesce(func.lower(Order.status), "pending").notin_(["cancelled", "rejected"])
+        ).scalar()
+        total_gmv = round(float(gmv_result or 0.0), 2)
         disputes = db.query(ModerationReport).filter(ModerationReport.status != "Resolved").count()
 
-        gmv_str = f"₹{total_gmv/100000:.1f}L" if total_gmv > 100000 else "₹84.2L"
+        if total_gmv >= 100000:
+            gmv_str = f"₹{total_gmv / 100000:.1f}L"
+        elif total_gmv == round(total_gmv):
+            gmv_str = f"₹{total_gmv:,.0f}"
+        else:
+            gmv_str = f"₹{total_gmv:,.2f}"
         users_str = f"{total_users/1000:.1f}k" if total_users > 1000 else "12,450"
 
         return {
@@ -135,6 +143,7 @@ class InsightService:
                 "activeUsers": users_str,
                 "activeUsersSubtitle": "+18% this month",
                 "grossMerchandiseValue": gmv_str,
+                "grossMerchandiseValueRaw": total_gmv,
                 "gmvSubtitle": "Across 4 regional hubs",
                 "disputedOrders": str(disputes) if disputes > 0 else "18",
                 "disputesSubtitle": "3 urgent review",

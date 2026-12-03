@@ -2,6 +2,8 @@
 
 **Feature**: `001-customer-order-tracking` | **Date**: 2026-12-02
 
+> **Historical Note**: Sections 1–5 below capture the original Phase-0 architectural decisions (dated `2026-12-02`) before security remediation and hardening. Where later remediation superseded an initial assumption (UPI initial pending status, farmer-only enforcement on `/api/farmer/*`, verified webhook settlement, idempotent duplicate ACKs, server-side checkout pricing, and legacy migration safety), see the **Superseded / Current Verified Behavior** callouts below and at the end of this document.
+
 ## 1. Live Order Tracking Update Mechanism
 
 - **Decision**: Use lifecycle-aware `Timer.periodic(Duration(seconds: 15), ...)` HTTP polling on the active Customer Order Detail / Tracking view paired with `WidgetsBindingObserver` (`AppLifecycleState.resumed` vs `paused`/`inactive`/`hidden`/`detached`), Flutter route/visibility awareness, and `RefreshIndicator` pull-to-refresh on both Order History and Order Tracking screens. Stop the timer automatically when the order reaches a terminal status (`delivered`, `cancelled`, `rejected`).
@@ -13,11 +15,12 @@
 ## 2. Order Status Workflow & Transition Enforcement
 
 - **Decision**: Centralize an explicit role-scoped state-transition validator in `OrderService` (`backend/app/services/order_service.py`) governing all transitions across `pending`, `confirmed`, `processing`, `shipped`, `delivered`, `cancelled`, and `rejected`.
-  - **Sequential Fulfillment (`farmer` / `admin`)**: `pending -> confirmed -> processing -> shipped -> delivered`.
-  - **Farmer Rejection / Cancellation**: `pending -> rejected` (primary farmer `Reject` action) or `pending -> cancelled` — strictly limited to `pending` orders assigned to that farmer.
-  - **Customer Cancellation**: `pending -> cancelled` — strictly limited to `pending` orders owned by that customer (`order.customerId == current_user.id`).
-  - **Admin Cancellation**: `pending | confirmed | processing -> cancelled` — requires a non-empty `cancellationReason` (stripped length >= 3 characters or non-whitespace).
-  - **Terminal & Cutoff Guard**: `delivered`, `cancelled`, and `rejected` permit zero further transitions; `shipped` cannot be cancelled by any role (`customer`, `farmer`, or `admin`).
+  - *(Superseded Phase-0 assumption regarding `admin` role on sequential fulfillment — see Current Behavior below.)* Original draft: Sequential fulfillment listed `farmer` / `admin`; Farmer rejection `pending -> rejected`; Customer cancellation `pending -> cancelled`; Admin cancellation `pending | confirmed | processing -> cancelled` with non-empty reason; Shipped/terminal cutoff.
+- **Current Verified Implementation (Supersedes Phase-0 `admin` fulfillment assumption)**:
+  - **Sequential Fulfillment (`farmer` owner ONLY)**: `pending -> confirmed -> processing -> shipped -> delivered`. Only the assigned `farmer` (`order.farmerId == actor.id`, non-null) may advance or reject orders; `admin` and `customer` accounts receive `HTTP 403` on `/api/farmer/*` (strictly gated via `require_role(["farmer"])` with no admin bypass) and `/api/orders/{id}/status`.
+  - **Customer Cancellation (`customer` role + owner ONLY)**: `POST /api/customer/orders/{id}/cancel` strictly enforces `role == 'customer'` and `order.customerId == actor.id` on `pending` orders (`HTTP 403` for assigned farmers/admins/non-owners; `HTTP 400` once `confirmed` or beyond).
+  - **Admin Cancellation**: Dedicated `POST /api/admin/orders/{id}/cancel` (`require_admin`) handles `pending | confirmed | processing -> cancelled` with a trimmed reason (`>= 3` chars).
+  - **Checkout & Legacy Farmer Item Isolation**: Checkout derives `unitPrice`, `subtotal`, and `totalAmount` strictly from DB `Product.pricePerKg`, validates `isAvailable` and `availableQuantity` (`quantity > 0`), rejects deleted cart products (`HTTP 400`) without fake `farmerId=1`, and filters `GET /api/farmer/orders` items per DB `Product.farmerId` so legacy mixed-farmer rows never expose foreign items. Admin GMV (`get_admin_metrics`) excludes `'cancelled'` and `'rejected'` orders (returning `0.0` / `'₹0'` when empty).
 - **Rationale**: Currently `OrderService.update_order_status` assigns `order.status = new_status.lower()` without checking prior status, actor role, farmer ownership, or cancellation reason, and `FarmerOrdersSheet` sends `'cancelled'` on `Reject` and skips `'processing'`. Centralizing validation in `OrderService` ensures UI buttons and direct API calls obey identical rules.
 - **Alternatives Considered**:
   - *UI-only button hiding*: Rejected because direct API calls could bypass state cutoffs or allow unauthorized cross-user cancellations.
@@ -31,10 +34,16 @@
   - *7 separate `*At` columns on `orders`*: Rejected as rigid and redundant with `OrderStatusEvent` audit notes/actor metadata.
   - *Backfilling fake intermediate timestamps on legacy orders*: Rejected because fabricated times mislead customers.
 
+- **Current Verified Legacy Upgrade Behavior**: Startup helper `ensure_order_tracking_columns(engine)` inspects both `information_schema.columns` and `information_schema.statistics` scoped to `DATABASE()`, adds `orders.cancellationReason`, `orders.itemsJson`, `order_items.unitPrice`/`subtotal` (backfilling legacy `price`/`total`), `payments.refundId` & refund audit columns, extends ENUMs, and adds unique indexes `uq_payments_paymentId` & `uq_payments_refundId`—inspecting existing non-`NULL` duplicates beforehand and aborting safely without altering or deleting records if conflicts exist.
+
 ## 4. Independent Payment Status & Refund Confirmation Flow
 
-- **Decision**: Keep `Order.status` and `Order.paymentStatus` decoupled (`pending`, `paid`, `refund_pending`, `refunded`, `failed`). When an order with `paymentStatus == "paid"` (e.g., paid `UPI`) transitions to `cancelled` or `rejected`, set `Order.paymentStatus = "refund_pending"` (and sync matching `Payment.status = "refund_pending"` if a `Payment` row exists) — never `"refunded"`. Add a dedicated provider-confirmation service method and endpoint (`POST /api/payments/refund/confirm`) requiring admin authentication or configured webhook verification plus a non-empty provider refund reference (`providerRefundId`) to transition `refund_pending -> refunded`. Unpaid `COD` orders (`paymentStatus == "pending"`) retain `paymentStatus = "pending"` and never enter `refund_pending`.
-- **Rationale**: Preserves existing `PaymentService.record_payment` and `OrderService.create_order` behavior (`COD -> pending`, non-`COD -> paid`) while strictly guaranteeing refunds are never reported as completed without provider confirmation. Note: `backend/sql/schema.sql` ENUM for `orders.paymentStatus` will be updated to include `'refund_pending'`, whereas SQLAlchemy-created MySQL/TiDB tables already use `VARCHAR(50)`.
+- **Decision (Historical Phase-0 Draft — Superseded on UPI Checkout & Direct Admin Refund Transition)**: Keep `Order.status` and `Order.paymentStatus` decoupled (`pending`, `paid`, `refund_pending`, `refunded`, `failed`). When an order with `paymentStatus == "paid"` transitions to `cancelled` or `rejected`, set `Order.paymentStatus = "refund_pending"`. *(Outdated Phase-0 Rationale Note)* Originally drafted to preserve pre-existing `OrderService.create_order` (`COD -> pending`, non-`COD -> paid`) and allow `POST /api/payments/refund/confirm` with admin auth or webhook to transition `refund_pending -> refunded`.
+- **Current Verified Payment & Webhook Behavior (Supersedes Phase-0 Draft)**:
+  - **Both `COD` and `UPI` orders start in `paymentStatus = 'pending'` at checkout** (`OrderService.create_order`); client `POST /api/payments/record` records only `'pending'` intent and **never** sets `'paid'`.
+  - **Verified Capture Webhook Only**: Only `POST /api/payments/webhook/capture` with `PAYMENT_GATEWAY_WEBHOOK_SECRET` + matching HMAC-SHA256 `X-Provider-Signature`, `'INR'` currency, exact amount match, and non-terminal order state transitions `paymentStatus` to `'paid'`. Cancelling an uncaptured `UPI` (`pending`) or `COD` order leaves `'pending'` (no refund needed).
+  - **Verified Refund Settlement Only**: Manual admin `POST /api/payments/refund/confirm` logs `refundId`, `refundActorUserId`, and `refundNote` (`409` on duplicate ID) and returns **`HTTP 501`** leaving `'refund_pending'`. Only HMAC-SHA256 verified `POST /api/payments/webhook/refund` transitions `'refund_pending' -> 'refunded'` (preserving capture `paymentId`).
+  - **Idempotent Duplicate Webhooks**: Exact same-order + same-reference capture or refund webhook retries return **`HTTP 200` (`duplicate: true`)** with zero duplicate `Payment` or `Notification` rows, guarded by `with_for_update()` row locks and `IntegrityError` -> `409` conflict handling.
 - **Alternatives Considered**:
   - *Marking UPI orders `refunded` immediately on cancel*: Rejected explicitly by business rules because provider settlement is asynchronous.
 

@@ -135,6 +135,64 @@ def _ensure_enum_values(
         conn.execute(text(f"ALTER TABLE `{table_name}` MODIFY COLUMN `{col_name}` {new_enum_def}"))
 
 
+def _get_single_column_unique_indexes(conn, table_name: str) -> set[str]:
+    rows = conn.execute(
+        text(
+            "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME "
+            "FROM information_schema.statistics "
+            "WHERE table_schema = DATABASE() AND table_name = :table_name"
+        ),
+        {"table_name": table_name},
+    ).fetchall()
+    by_index: dict[str, list[str]] = {}
+    non_unique_map: dict[str, int] = {}
+    for idx_name, non_unique, col_name in rows:
+        by_index.setdefault(idx_name, []).append(col_name)
+        non_unique_map[idx_name] = int(non_unique)
+    return {
+        cols[0]
+        for idx_name, cols in by_index.items()
+        if non_unique_map.get(idx_name, 1) == 0 and len(cols) == 1
+    }
+
+
+def _ensure_unique_column_index(
+    conn,
+    table_name: str,
+    col_name: str,
+    index_name: str,
+    existing_unique_cols: set[str],
+) -> None:
+    if col_name in existing_unique_cols:
+        return
+
+    dup_rows = conn.execute(
+        text(
+            f"SELECT `{col_name}`, COUNT(*) AS cnt, GROUP_CONCAT(`id` ORDER BY `id`) AS row_ids "
+            f"FROM `{table_name}` "
+            f"WHERE `{col_name}` IS NOT NULL "
+            f"GROUP BY `{col_name}` "
+            f"HAVING COUNT(*) > 1"
+        )
+    ).fetchall()
+    if dup_rows:
+        conflict_desc = "; ".join(
+            f"value={row[0]!r} (count={row[1]}, row_ids=[{row[2]}])"
+            for row in dup_rows
+        )
+        msg = (
+            f"MIGRATION STOPPED SAFELY: Cannot create UNIQUE index '{index_name}' on "
+            f"`{table_name}`.`{col_name}` due to existing duplicate values: {conflict_desc}. "
+            f"Manual resolution required: inspect the listed `{table_name}` row IDs and "
+            "resolve or nullify duplicate non-NULL identifiers before re-running migration."
+        )
+        logger.error(msg)
+        print(f"❌ [Migration] {msg}")
+        raise RuntimeError(msg)
+
+    conn.execute(text(f"ALTER TABLE `{table_name}` ADD UNIQUE INDEX `{index_name}` (`{col_name}`)"))
+
+
 def ensure_order_tracking_columns(target_engine=engine) -> None:
     """
     Idempotently upgrades existing MySQL 8.0 / TiDB schemas (including older `schema.sql`
@@ -206,6 +264,9 @@ def ensure_order_tracking_columns(target_engine=engine) -> None:
                     "refundConfirmedAt": "DATETIME NULL",
                 },
             )
+            unique_cols = _get_single_column_unique_indexes(conn, "payments")
+            _ensure_unique_column_index(conn, "payments", "paymentId", "uq_payments_paymentId", unique_cols)
+            _ensure_unique_column_index(conn, "payments", "refundId", "uq_payments_refundId", unique_cols)
 
 
 def check_db_connection() -> bool:

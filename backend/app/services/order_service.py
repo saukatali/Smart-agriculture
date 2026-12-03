@@ -1,4 +1,5 @@
 import json
+import math
 import time
 from typing import Optional
 from fastapi import HTTPException, status
@@ -33,17 +34,138 @@ STAGE_METADATA = {
 
 class OrderService:
     @staticmethod
+    def _parse_product_id(raw_pid: object) -> Optional[int]:
+        if isinstance(raw_pid, bool) or raw_pid is None:
+            return None
+        if isinstance(raw_pid, int):
+            return raw_pid if raw_pid > 0 else None
+        if isinstance(raw_pid, str) and raw_pid.strip().isdigit():
+            parsed = int(raw_pid.strip())
+            return parsed if parsed > 0 else None
+        return None
+
+    @staticmethod
+    def _parse_positive_quantity(raw_qty: object, field_name: str = "Quantity") -> float:
+        if isinstance(raw_qty, bool) or raw_qty is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{field_name} must be a positive number.",
+            )
+        try:
+            qty = float(raw_qty)
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{field_name} must be a valid number.",
+            )
+        if math.isnan(qty) or math.isinf(qty) or qty <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{field_name} must be greater than 0.",
+            )
+        return qty
+
+    @staticmethod
+    def _validate_and_price_order_item(
+        db: Session,
+        raw_product_id: object,
+        raw_quantity: object,
+        product_cache: Optional[dict[int, Product]] = None,
+    ) -> dict:
+        """
+        Resolves a checkout item strictly from the database Product row (`pricePerKg`,
+        `isAvailable`, `availableQuantity`, `farmerId`) and rejects missing products,
+        unavailable listings, invalid quantities, or out-of-stock quantities.
+        """
+        pid = OrderService._parse_product_id(raw_product_id)
+        if pid is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Each order item must specify a valid existing productId.",
+            )
+        qty = OrderService._parse_positive_quantity(raw_quantity, "Order quantity")
+
+        if product_cache is not None and pid in product_cache:
+            prod = product_cache[pid]
+        else:
+            prod = db.query(Product).filter(Product.id == pid).with_for_update().first()
+            if prod is not None and product_cache is not None:
+                product_cache[pid] = prod
+
+        if not prod:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Product (ID {pid}) no longer exists and cannot be ordered.",
+            )
+        if not bool(prod.isAvailable):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Product '{prod.name}' is currently unavailable.",
+            )
+
+        available_qty = float(prod.availableQuantity or 0.0)
+        if available_qty <= 0 or qty > available_qty:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Insufficient stock for '{prod.name}': requested {qty}, available {available_qty}.",
+            )
+
+        unit_price = round(float(prod.pricePerKg), 2)
+        if math.isnan(unit_price) or math.isinf(unit_price) or unit_price < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid server price configuration for product '{prod.name}'.",
+            )
+        subtotal = round(qty * unit_price, 2)
+
+        return {
+            "productId": prod.id,
+            "productName": prod.name,
+            "quantity": qty,
+            "unit": prod.unit or "kg",
+            "unitPrice": unit_price,
+            "price": unit_price,
+            "subtotal": subtotal,
+            "primaryImage": prod.primaryImage or "grain",
+            "farmerId": prod.farmerId,
+            "availableQuantity": available_qty,
+        }
+
+    @staticmethod
     def get_cart(db: Session, user_id: int) -> dict:
         items = db.query(CartItem).filter(CartItem.userId == user_id).order_by(CartItem.id.desc()).all()
         formatted_items = []
         total = 0.0
+        has_unavailable = False
 
         for ci in items:
             prod = db.query(Product).filter(Product.id == ci.productId).first()
-            farmer_user = db.query(User).filter(User.id == prod.farmerId).first() if prod else None
-            price = prod.pricePerKg if prod else ci.price
-            sub = price * ci.quantity
+            if not prod:
+                has_unavailable = True
+                formatted_items.append({
+                    "id": ci.id,
+                    "userId": ci.userId,
+                    "productId": ci.productId,
+                    "quantity": ci.quantity,
+                    "price": 0.0,
+                    "productName": "Unavailable Product",
+                    "unit": "kg",
+                    "primaryImage": "grain",
+                    "location": None,
+                    "farmerId": None,
+                    "farmerName": "Unavailable",
+                    "isMissing": True,
+                    "isAvailable": False,
+                    "createdAt": str(ci.createdAt) if ci.createdAt else None,
+                })
+                continue
+
+            farmer_user = db.query(User).filter(User.id == prod.farmerId).first()
+            price = round(float(prod.pricePerKg), 2)
+            sub = round(price * ci.quantity, 2)
             total += sub
+            if not bool(prod.isAvailable) or float(prod.availableQuantity or 0.0) < ci.quantity:
+                has_unavailable = True
 
             formatted_items.append({
                 "id": ci.id,
@@ -51,12 +173,14 @@ class OrderService:
                 "productId": ci.productId,
                 "quantity": ci.quantity,
                 "price": price,
-                "productName": prod.name if prod else "Produce",
-                "unit": prod.unit if prod else "kg",
-                "primaryImage": prod.primaryImage if prod else "grain",
-                "location": prod.location if prod else "Ahmedabad",
-                "farmerId": prod.farmerId if prod else 1,
+                "productName": prod.name,
+                "unit": prod.unit or "kg",
+                "primaryImage": prod.primaryImage or "grain",
+                "location": prod.location or "Ahmedabad",
+                "farmerId": prod.farmerId,
                 "farmerName": farmer_user.name if farmer_user else "Local Farmer",
+                "isMissing": False,
+                "isAvailable": bool(prod.isAvailable),
                 "createdAt": str(ci.createdAt) if ci.createdAt else None,
             })
 
@@ -65,30 +189,46 @@ class OrderService:
             "count": len(formatted_items),
             "items": formatted_items,
             "totalAmount": round(total, 2),
+            "hasUnavailableItems": has_unavailable,
         }
 
     @staticmethod
     def add_to_cart(db: Session, user_id: int, product_id: int, quantity: float = 1.0) -> dict:
+        qty = OrderService._parse_positive_quantity(quantity, "Cart quantity")
         prod = db.query(Product).filter(Product.id == product_id).first()
         if not prod:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+        if not bool(prod.isAvailable):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Product '{prod.name}' is currently unavailable.",
+            )
 
         existing = db.query(CartItem).filter(
             CartItem.userId == user_id,
             CartItem.productId == product_id,
         ).first()
 
+        new_qty = (existing.quantity if existing else 0.0) + qty
+        available_qty = float(prod.availableQuantity or 0.0)
+        if available_qty <= 0 or new_qty > available_qty:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Insufficient stock for '{prod.name}': requested {new_qty}, available {available_qty}.",
+            )
+
+        server_price = round(float(prod.pricePerKg), 2)
         if existing:
-            existing.quantity += quantity
-            existing.price = prod.pricePerKg
+            existing.quantity = new_qty
+            existing.price = server_price
             db.commit()
             db.refresh(existing)
         else:
             new_item = CartItem(
                 userId=user_id,
                 productId=product_id,
-                quantity=quantity,
-                price=prod.pricePerKg,
+                quantity=qty,
+                price=server_price,
             )
             db.add(new_item)
             db.commit()
@@ -101,10 +241,31 @@ class OrderService:
         if not item:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cart item not found")
 
+        if isinstance(quantity, bool) or math.isnan(float(quantity)) or math.isinf(float(quantity)):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Quantity must be a valid number.")
+
         if quantity <= 0:
             db.delete(item)
         else:
-            item.quantity = quantity
+            prod = db.query(Product).filter(Product.id == item.productId).first()
+            if not prod:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Product (ID {item.productId}) no longer exists and cannot be updated.",
+                )
+            if not bool(prod.isAvailable):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Product '{prod.name}' is currently unavailable.",
+                )
+            available_qty = float(prod.availableQuantity or 0.0)
+            if quantity > available_qty:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Insufficient stock for '{prod.name}': requested {quantity}, available {available_qty}.",
+                )
+            item.quantity = float(quantity)
+            item.price = round(float(prod.pricePerKg), 2)
         db.commit()
 
         return OrderService.get_cart(db, user_id)
@@ -144,43 +305,79 @@ class OrderService:
     @staticmethod
     def create_order(db: Session, customer_id: int, data: OrderCreate) -> dict:
         order_number = f"ORD-{int(time.time()) % 1000000:06d}-{int(time.time() * 1000) % 900 + 100}"
-        farmer_id = 1
-        items_payload = []
-        total_amount = 0.0
+        items_payload: list[dict] = []
+        product_cache: dict[int, Product] = {}
+        is_direct = data.directItem is not None
 
-        if data.directItem:
-            items_payload = [data.directItem]
-            unit_price = float(data.directItem.get("price") or data.directItem.get("unitPrice") or 0)
-            qty = float(data.directItem.get("quantity") or 1)
-            total_amount = unit_price * qty
-            prod_id = data.directItem.get("productId")
-            prod = db.query(Product).filter(Product.id == prod_id).first() if prod_id is not None else None
-            if prod:
-                farmer_id = prod.farmerId
-            elif data.directItem.get("farmerId") is not None:
-                farmer_id = int(data.directItem["farmerId"])
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Direct order item must specify a valid farmerId or productId.",
-                )
+        if is_direct:
+            validated = OrderService._validate_and_price_order_item(
+                db,
+                data.directItem.get("productId"),
+                data.directItem.get("quantity"),
+                product_cache=product_cache,
+            )
+            items_payload = [validated]
         else:
-            cart = OrderService.get_cart(db, customer_id)
-            if not cart["items"]:
+            cart_rows = (
+                db.query(CartItem)
+                .filter(CartItem.userId == customer_id)
+                .order_by(CartItem.productId.asc(), CartItem.id.asc())
+                .all()
+            )
+            if not cart_rows:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Your cart is empty.")
-            items_payload = cart["items"]
-            farmer_ids = {
-                int(itm["farmerId"])
-                for itm in items_payload
-                if itm.get("farmerId") is not None
-            }
-            if len(farmer_ids) > 1:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Mixed-farmer carts cannot be checked out in a single order. Please place separate orders per farmer.",
+
+            qty_by_pid: dict[int, float] = {}
+            for ci in cart_rows:
+                validated = OrderService._validate_and_price_order_item(
+                    db,
+                    ci.productId,
+                    ci.quantity,
+                    product_cache=product_cache,
                 )
-            total_amount = cart["totalAmount"]
-            farmer_id = next(iter(farmer_ids), 1)
+                pid = validated["productId"]
+                qty_by_pid[pid] = qty_by_pid.get(pid, 0.0) + validated["quantity"]
+                if qty_by_pid[pid] > validated["availableQuantity"]:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"Insufficient stock for '{validated['productName']}': "
+                            f"requested {qty_by_pid[pid]}, available {validated['availableQuantity']}."
+                        ),
+                    )
+                items_payload.append(validated)
+
+        farmer_ids = {
+            int(itm["farmerId"])
+            for itm in items_payload
+            if itm.get("farmerId") is not None
+        }
+        if len(farmer_ids) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Mixed-farmer carts cannot be checked out in a single order. Please place separate orders per farmer.",
+            )
+        if not farmer_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unable to resolve a valid farmer for checkout items.",
+            )
+
+        farmer_id = next(iter(farmer_ids))
+        total_amount = round(sum(float(itm["subtotal"]) for itm in items_payload), 2)
+        sanitized_snapshot = [
+            {
+                "productId": itm["productId"],
+                "productName": itm["productName"],
+                "quantity": itm["quantity"],
+                "unit": itm["unit"],
+                "unitPrice": itm["unitPrice"],
+                "subtotal": itm["subtotal"],
+                "primaryImage": itm["primaryImage"],
+                "farmerId": itm["farmerId"],
+            }
+            for itm in items_payload
+        ]
 
         method_upper = (data.paymentMethod or "COD").strip().upper()
 
@@ -193,7 +390,7 @@ class OrderService:
             deliveryAddress=data.deliveryAddress,
             paymentMethod=method_upper,
             paymentStatus="pending",
-            itemsJson=json.dumps(items_payload, default=str),
+            itemsJson=json.dumps(sanitized_snapshot, default=str),
             customerName=data.customerName,
             customerMobile=data.customerMobile,
         )
@@ -202,19 +399,13 @@ class OrderService:
         db.refresh(new_order)
 
         for itm in items_payload:
-            prod_id = itm.get("productId")
-            prod_name = itm.get("productName") or itm.get("name") or "Produce"
-            qty = float(itm.get("quantity") or 1)
-            unit_price = float(itm.get("price") or itm.get("unitPrice") or 0)
-            sub = qty * unit_price
-
             order_item = OrderItem(
                 orderId=new_order.id,
-                productId=prod_id,
-                productName=prod_name,
-                quantity=qty,
-                unitPrice=unit_price,
-                subtotal=sub,
+                productId=itm["productId"],
+                productName=itm["productName"],
+                quantity=itm["quantity"],
+                unitPrice=itm["unitPrice"],
+                subtotal=itm["subtotal"],
             )
             db.add(order_item)
 
@@ -236,7 +427,7 @@ class OrderService:
         db.add(notif)
         db.commit()
 
-        if not data.directItem:
+        if not is_direct:
             OrderService.clear_cart(db, customer_id)
 
         return {
@@ -261,7 +452,8 @@ class OrderService:
         db: Session,
         order: Order,
         product_cache: Optional[dict[int, Optional[Product]]] = None,
-    ) -> list[dict]:
+        restrict_farmer_id: Optional[int] = None,
+    ) -> tuple[list[dict], bool]:
         cache = product_cache if product_cache is not None else {}
 
         def _get_product(pid: Optional[int]) -> Optional[Product]:
@@ -271,48 +463,63 @@ class OrderService:
                 cache[pid] = db.query(Product).filter(Product.id == pid).first()
             return cache[pid]
 
-        serialized: list[dict] = []
+        raw_entries: list[dict] = []
         if order.items:
             for item in order.items:
-                prod = _get_product(item.productId)
-                serialized.append({
+                raw_entries.append({
                     "id": item.id,
-                    "productId": item.productId,
+                    "productId": OrderService._parse_product_id(item.productId),
                     "productName": item.productName,
                     "quantity": float(item.quantity or 0.0),
-                    "unit": prod.unit if prod else "kg",
                     "unitPrice": float(item.unitPrice or 0.0),
                     "subtotal": float(item.subtotal or 0.0),
-                    "primaryImage": prod.primaryImage if prod else "grain",
+                    "unit": None,
+                    "primaryImage": None,
                 })
-            return serialized
-
-        # Legacy fallback for seeded orders populated via `itemsJson` without `order_items` rows
-        if order.itemsJson:
+        elif order.itemsJson:
+            # Legacy fallback for seeded orders populated via `itemsJson` without `order_items` rows
             try:
                 parsed = json.loads(order.itemsJson)
                 if isinstance(parsed, list):
                     for idx, raw in enumerate(parsed):
                         if not isinstance(raw, dict):
                             continue
-                        pid = raw.get("productId")
-                        prod = _get_product(pid if isinstance(pid, int) else None)
                         qty = float(raw.get("quantity") or 1.0)
                         unit_price = float(raw.get("unitPrice") or raw.get("price") or 0.0)
                         subtotal = float(raw.get("subtotal") or raw.get("total") or (qty * unit_price))
-                        serialized.append({
+                        raw_entries.append({
                             "id": int(raw.get("id") or (idx + 1)),
-                            "productId": pid,
+                            "productId": OrderService._parse_product_id(raw.get("productId")),
                             "productName": str(raw.get("productName") or raw.get("name") or "Produce"),
                             "quantity": qty,
-                            "unit": str(raw.get("unit") or (prod.unit if prod else "kg")),
                             "unitPrice": unit_price,
                             "subtotal": subtotal,
-                            "primaryImage": raw.get("primaryImage") or (prod.primaryImage if prod else "grain"),
+                            "unit": raw.get("unit"),
+                            "primaryImage": raw.get("primaryImage"),
                         })
             except Exception:
                 pass
-        return serialized
+
+        serialized: list[dict] = []
+        excluded_any = False
+        for entry in raw_entries:
+            prod = _get_product(entry["productId"])
+            if restrict_farmer_id is not None:
+                # Strict farmer item isolation: never expose foreign or unverified deleted-product items
+                if prod is None or prod.farmerId != restrict_farmer_id:
+                    excluded_any = True
+                    continue
+            serialized.append({
+                "id": entry["id"],
+                "productId": entry["productId"],
+                "productName": entry["productName"],
+                "quantity": entry["quantity"],
+                "unit": str(entry["unit"] or (prod.unit if prod else "kg")),
+                "unitPrice": entry["unitPrice"],
+                "subtotal": entry["subtotal"],
+                "primaryImage": entry["primaryImage"] or (prod.primaryImage if prod else "grain"),
+            })
+        return serialized, excluded_any
 
     @staticmethod
     def build_order_timeline(order: Order) -> list[dict]:
@@ -420,7 +627,7 @@ class OrderService:
             "customerMobile": order.customerMobile,
             "createdAt": order.createdAt,
             "updatedAt": order.updatedAt,
-            "items": OrderService._serialize_order_items(db, order, product_cache=product_cache),
+            "items": OrderService._serialize_order_items(db, order, product_cache=product_cache)[0],
             "timeline": OrderService.build_order_timeline(order) if include_timeline else [],
         }
 
@@ -434,15 +641,27 @@ class OrderService:
             .all()
         )
         product_cache: dict[int, Optional[Product]] = {}
-        return [
-            {
+        results: list[dict] = []
+        for o in orders:
+            visible_items, excluded_any = OrderService._serialize_order_items(
+                db,
+                o,
+                product_cache=product_cache,
+                restrict_farmer_id=farmer_id,
+            )
+            scoped_total = (
+                round(sum(float(itm["subtotal"]) for itm in visible_items), 2)
+                if excluded_any
+                else o.totalAmount
+            )
+            results.append({
                 "id": o.id,
                 "orderNumber": o.orderNumber,
                 "customerId": o.customerId,
                 "farmerId": o.farmerId,
                 "customerName": o.customerName or "Customer",
                 "customerMobile": o.customerMobile,
-                "totalAmount": o.totalAmount,
+                "totalAmount": scoped_total,
                 "status": (o.status or "pending").lower(),
                 "deliveryAddress": o.deliveryAddress,
                 "paymentMethod": o.paymentMethod or "COD",
@@ -450,10 +669,9 @@ class OrderService:
                 "cancellationReason": o.cancellationReason,
                 "createdAt": o.createdAt,
                 "updatedAt": o.updatedAt,
-                "items": OrderService._serialize_order_items(db, o, product_cache=product_cache),
-            }
-            for o in orders
-        ]
+                "items": visible_items,
+            })
+        return results
 
     @staticmethod
     def get_all_orders_enriched(db: Session, limit: int = 50) -> list[dict]:
@@ -536,6 +754,7 @@ class OrderService:
         actor_user: Optional[User] = None,
         reason: Optional[str] = None,
         allow_admin_cancel: bool = False,
+        require_customer_actor: bool = False,
     ) -> dict:
         if actor_user is None:
             raise HTTPException(
@@ -550,12 +769,25 @@ class OrderService:
                 detail="Forbidden: Unsupported user role.",
             )
 
+        if require_customer_actor and actor_role != "customer":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Only customer accounts may cancel orders via the customer endpoint.",
+            )
+
         order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
         if not order:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
 
         current_status = (order.status or "pending").lower()
         target_status = (new_status or "").strip().lower()
+
+        # Explicit customer-endpoint ownership check (defense in depth)
+        if require_customer_actor and order.customerId != actor_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You can only cancel your own orders.",
+            )
 
         # Ownership enforcement (unassigned farmerId=None orders reject farmer mutations)
         if actor_role == "farmer":
@@ -702,12 +934,23 @@ class OrderService:
         order_id: int,
         reason: Optional[str] = None,
     ) -> dict:
+        if customer_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required to cancel your order.",
+            )
+        if (customer_user.role or "").strip().lower() != "customer":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Only customer accounts may cancel orders via the customer endpoint.",
+            )
         return OrderService.update_order_status(
             db,
             order_id=order_id,
             new_status="cancelled",
             actor_user=customer_user,
             reason=reason,
+            require_customer_actor=True,
         )
 
     @staticmethod

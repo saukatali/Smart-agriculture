@@ -3,6 +3,7 @@ from typing import Optional
 from fastapi import HTTPException, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.notification import Notification
@@ -78,6 +79,36 @@ class PaymentService:
         return payment
 
     @staticmethod
+    def _build_capture_response(
+        order: Order,
+        payment: Payment,
+        message: str,
+        *,
+        success: bool = True,
+        duplicate: bool = False,
+    ) -> dict:
+        payload = {
+            "success": success,
+            "duplicate": duplicate,
+            "message": message,
+            "order": {
+                "id": order.id,
+                "orderNumber": order.orderNumber,
+                "status": order.status,
+                "paymentStatus": order.paymentStatus,
+            },
+            "payment": {
+                "id": payment.id,
+                "orderId": payment.orderId,
+                "paymentId": payment.paymentId,
+                "amount": payment.amount,
+                "status": payment.status,
+                "method": payment.method,
+            },
+        }
+        return payload
+
+    @staticmethod
     def apply_verified_capture_webhook(
         db: Session,
         order_id: int,
@@ -91,6 +122,8 @@ class PaymentService:
         """
         Transitions `Order.paymentStatus` to `'paid'` ONLY after cryptographic
         provider webhook signature, amount, currency, status, and idempotency checks.
+        Exact duplicate capture retries for the same order + paymentId return HTTP 200
+        with zero duplicate Payment records or notifications.
         """
         cleaned_payment_id = (provider_payment_id or "").strip()
         if len(cleaned_payment_id) < 3:
@@ -103,29 +136,16 @@ class PaymentService:
         if not order:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
 
-        if (order.status or "").strip().lower() in ("cancelled", "rejected"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot capture payment for an order in '{order.status}' status.",
-            )
-
-        existing_pid = db.query(Payment).filter(Payment.paymentId == cleaned_payment_id).first()
-        if existing_pid:
-            if existing_pid.orderId != order_id:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Payment ID '{cleaned_payment_id}' is already associated with another order.",
-                )
-            if (existing_pid.status or "").strip().lower() in ("paid", "completed", "refund_pending", "refunded"):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Duplicate webhook: payment ID '{cleaned_payment_id}' already captured.",
-                )
-
-        if (order.paymentStatus or "").strip().lower() in ("paid", "completed", "refund_pending", "refunded"):
+        existing_pid = (
+            db.query(Payment)
+            .filter(Payment.paymentId == cleaned_payment_id)
+            .with_for_update()
+            .first()
+        )
+        if existing_pid and existing_pid.orderId != order_id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Duplicate webhook: order paymentStatus is already '{order.paymentStatus}'.",
+                detail=f"Payment ID '{cleaned_payment_id}' is already associated with another order.",
             )
 
         if (currency or "").strip().upper() != "INR":
@@ -142,16 +162,53 @@ class PaymentService:
                 detail=f"Payment amount mismatch: expected ₹{order.totalAmount:.2f}, received ₹{amount:.2f}.",
             )
 
+        order_pay_status = (order.paymentStatus or "").strip().lower()
         normalized_status = (provider_status or "").strip().lower()
+        settled_statuses = ("paid", "completed", "refund_pending", "refunded")
+
+        # Exact idempotent replay for the same order and paymentId already captured/settled
+        if (
+            existing_pid
+            and existing_pid.orderId == order_id
+            and (existing_pid.status or "").strip().lower() in settled_statuses
+            and normalized_status in ("captured", "paid", "succeeded")
+        ):
+            return PaymentService._build_capture_response(
+                order,
+                existing_pid,
+                f"Duplicate capture webhook acknowledged safely; payment '{cleaned_payment_id}' was already processed.",
+                success=True,
+                duplicate=True,
+            )
+
+        if order_pay_status in settled_statuses:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Conflicting webhook: order paymentStatus is already '{order.paymentStatus}'.",
+            )
+
+        if (order.status or "").strip().lower() in ("cancelled", "rejected"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot capture payment for an order in '{order.status}' status.",
+            )
+
         existing_row = (
             existing_pid
             or db.query(Payment)
             .filter(Payment.orderId == order_id)
             .order_by(Payment.id.desc())
+            .with_for_update()
             .first()
         )
 
         if normalized_status == "failed":
+            was_already_failed = (
+                existing_row is not None
+                and existing_row.paymentId == cleaned_payment_id
+                and (existing_row.status or "").strip().lower() == "failed"
+                and order_pay_status == "failed"
+            )
             order.paymentStatus = "failed"
             if existing_row:
                 existing_row.paymentId = cleaned_payment_id
@@ -172,29 +229,28 @@ class PaymentService:
                     signature=verified_signature,
                 )
                 db.add(payment)
-            db.commit()
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Conflicting payment ID '{cleaned_payment_id}'.",
+                )
             db.refresh(order)
             db.refresh(payment)
-            return {
-                "success": False,
-                "message": "Payment failure recorded from provider webhook.",
-                "order": {
-                    "id": order.id,
-                    "orderNumber": order.orderNumber,
-                    "status": order.status,
-                    "paymentStatus": order.paymentStatus,
-                },
-                "payment": {
-                    "id": payment.id,
-                    "orderId": payment.orderId,
-                    "paymentId": payment.paymentId,
-                    "status": payment.status,
-                },
-            }
+            return PaymentService._build_capture_response(
+                order,
+                payment,
+                "Payment failure recorded from provider webhook.",
+                success=False,
+                duplicate=was_already_failed,
+            )
 
         if normalized_status not in ("captured", "paid", "succeeded"):
             return {
                 "success": False,
+                "duplicate": False,
                 "message": f"Webhook status '{provider_status}' keeps paymentStatus='{order.paymentStatus}'.",
                 "order": {
                     "id": order.id,
@@ -235,28 +291,24 @@ class PaymentService:
             isRead=False,
         )
         db.add(notif)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Conflicting payment ID '{cleaned_payment_id}'.",
+            )
         db.refresh(order)
         db.refresh(payment)
 
-        return {
-            "success": True,
-            "message": "Payment captured and verified via provider webhook.",
-            "order": {
-                "id": order.id,
-                "orderNumber": order.orderNumber,
-                "status": order.status,
-                "paymentStatus": order.paymentStatus,
-            },
-            "payment": {
-                "id": payment.id,
-                "orderId": payment.orderId,
-                "paymentId": payment.paymentId,
-                "amount": payment.amount,
-                "status": payment.status,
-                "method": payment.method,
-            },
-        }
+        return PaymentService._build_capture_response(
+            order,
+            payment,
+            "Payment captured and verified via provider webhook.",
+            success=True,
+            duplicate=False,
+        )
 
     @staticmethod
     def mark_refund_pending(db: Session, order: Order) -> bool:
@@ -392,6 +444,36 @@ class PaymentService:
         )
 
     @staticmethod
+    def _build_refund_response(
+        order: Order,
+        payment: Payment,
+        message: str,
+        *,
+        duplicate: bool = False,
+    ) -> dict:
+        return {
+            "success": True,
+            "duplicate": duplicate,
+            "message": message,
+            "order": {
+                "id": order.id,
+                "orderNumber": order.orderNumber,
+                "status": order.status,
+                "paymentStatus": order.paymentStatus,
+            },
+            "payment": {
+                "id": payment.id,
+                "orderId": payment.orderId,
+                "paymentId": payment.paymentId,
+                "refundId": payment.refundId,
+                "amount": payment.amount,
+                "status": payment.status,
+                "method": payment.method,
+                "refundConfirmedAt": str(payment.refundConfirmedAt) if payment.refundConfirmedAt else None,
+            },
+        }
+
+    @staticmethod
     def apply_verified_provider_webhook(
         db: Session,
         order_id: int,
@@ -401,6 +483,8 @@ class PaymentService:
     ) -> dict:
         """
         Applies a cryptographically verified payment-provider refund settlement webhook.
+        Exact duplicate refund retries for the same order + refundId return HTTP 200
+        with zero duplicate Payment records or notifications.
         """
         cleaned_refund_id = (provider_refund_id or "").strip()
         if len(cleaned_refund_id) < 3:
@@ -413,7 +497,41 @@ class PaymentService:
         if not order:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
 
-        if (order.paymentStatus or "").strip().lower() != "refund_pending":
+        PaymentService._ensure_unique_refund_id(db, order_id, cleaned_refund_id)
+
+        if (
+            db.query(Payment)
+            .filter(Payment.orderId == order.id, Payment.paymentId == cleaned_refund_id)
+            .first()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Refund reference ID '{cleaned_refund_id}' conflicts with an existing payment ID.",
+            )
+
+        order_pay_status = (order.paymentStatus or "").strip().lower()
+        normalized_provider_status = (provider_status or "").strip().lower()
+
+        if order_pay_status == "refunded" and normalized_provider_status in ("refunded", "processed", "settled"):
+            existing_refund = (
+                db.query(Payment)
+                .filter(Payment.orderId == order.id, Payment.refundId == cleaned_refund_id)
+                .with_for_update()
+                .first()
+            )
+            if existing_refund and (existing_refund.status or "").strip().lower() == "refunded":
+                return PaymentService._build_refund_response(
+                    order,
+                    existing_refund,
+                    f"Duplicate refund webhook acknowledged safely; refund '{cleaned_refund_id}' was already completed.",
+                    duplicate=True,
+                )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Conflicting refund webhook: order is already refunded with a different refund reference.",
+            )
+
+        if order_pay_status != "refund_pending":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
@@ -422,12 +540,10 @@ class PaymentService:
                 ),
             )
 
-        PaymentService._ensure_unique_refund_id(db, order_id, cleaned_refund_id)
-
-        normalized_provider_status = (provider_status or "").strip().lower()
         if normalized_provider_status not in ("refunded", "processed", "settled"):
             return {
                 "success": False,
+                "duplicate": False,
                 "message": f"Webhook status '{provider_status}' keeps order in refund_pending.",
                 "order": {
                     "id": order.id,
@@ -445,6 +561,7 @@ class PaymentService:
             db.query(Payment)
             .filter(Payment.orderId == order.id)
             .order_by(Payment.id.desc())
+            .with_for_update()
             .first()
         )
         if payment:
@@ -476,27 +593,20 @@ class PaymentService:
             isRead=False,
         )
         db.add(notif)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Conflicting refund reference ID '{cleaned_refund_id}'.",
+            )
         db.refresh(order)
         db.refresh(payment)
 
-        return {
-            "success": True,
-            "message": "Refund confirmed via verified payment provider webhook.",
-            "order": {
-                "id": order.id,
-                "orderNumber": order.orderNumber,
-                "status": order.status,
-                "paymentStatus": order.paymentStatus,
-            },
-            "payment": {
-                "id": payment.id,
-                "orderId": payment.orderId,
-                "paymentId": payment.paymentId,
-                "refundId": payment.refundId,
-                "amount": payment.amount,
-                "status": payment.status,
-                "method": payment.method,
-                "refundConfirmedAt": str(payment.refundConfirmedAt),
-            },
-        }
+        return PaymentService._build_refund_response(
+            order,
+            payment,
+            "Refund confirmed via verified payment provider webhook.",
+            duplicate=False,
+        )

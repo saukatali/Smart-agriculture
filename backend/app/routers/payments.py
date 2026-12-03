@@ -56,7 +56,7 @@ def record_payment(
     }
 
 
-@router.post("/webhook/capture", summary="Verified payment-provider webhook to mark payment captured/paid")
+@router.post("/webhook/capture", summary="Verified payment-provider webhook to mark payment captured/paid (idempotent)")
 async def capture_webhook(
     request: Request,
     db: Session = Depends(get_db),
@@ -100,7 +100,7 @@ def confirm_refund(
     )
 
 
-@router.post("/webhook/refund", summary="Verified payment-provider webhook to mark refund completed")
+@router.post("/webhook/refund", summary="Verified payment-provider webhook to mark refund completed (idempotent)")
 async def refund_webhook(
     request: Request,
     db: Session = Depends(get_db),

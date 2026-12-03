@@ -4,9 +4,11 @@ Pixel-perfect Flutter recreation of the uploaded **AgriSmart** mobile applicatio
 
 ---
 
-## 📱 Recreated Screens Overview
+## 📱 UI Design Mockup Overview (Reference Figures)
 
-The design comprises 5 distinct mobile screens (reference canvas dimension `390 x 884`):
+The design comprises 5 distinct mobile screens (reference canvas dimension `390 x 884`).
+
+> **Note**: Figures listed below (`₹72,450`, `₹142,800`, `12,450`, `24%`, `14ms`, etc.) document the initial UI design mockup and static offline fallback cards — live connected screens query MySQL via FastAPI (`GET /api/farmer/dashboard`, `GET /api/admin/dashboard`, etc.) where farmer revenue and Admin GMV are computed from non-cancelled, non-rejected database orders (`₹0` when no eligible orders exist).
 
 ### 1. Onboarding / Role Selection (`lib/screens/onboarding_screen.dart`)
 - **Brand Header**: AgriSmart leaf logo emblem with soft mint container.
@@ -157,15 +159,16 @@ flutter run
 - **Customer Navigation & Order History**:
   - Customers (`AppRole.customer`) access `CustomerOrdersScreen` directly from the `Orders` bottom navigation tab (`index == 2`) or via **Track Order** in `CustomerCartSheet` immediately after checkout.
   - Both `COD` and `UPI` orders start in `paymentStatus = 'pending'` at checkout; `UPI` only becomes `'paid'` after verified server-side payment-provider webhook capture (`POST /api/payments/webhook/capture`).
+  - Checkout computes prices, subtotals, and totals strictly from server-side product records (`Product.pricePerKg`), validates availability, positive quantities, and stock across both direct and cart checkouts, and rejects deleted cart items or mixed-farmer carts cleanly.
   - Supports status filters (`All`, `Active`, `Delivered`, `Cancelled / Rejected`), pull-to-refresh, item summaries, and payment/refund badges (`UPI Pending`, `Paid`, `Refund Pending`, `Refunded`, `No Refund Needed (Unpaid)`, `No Refund Needed (COD)`).
 - **Live Order Tracking (`CustomerOrderDetailScreen`)**:
   - Displays the 5-stage vertical fulfillment timeline (`OrderTimelineWidget`) and item/delivery/payment breakdown.
   - Polls `GET /api/customer/orders/{id}` every 15 seconds while the order is active, pausing immediately when the app is backgrounded or covered by dialogs/routes, and stopping permanently when `delivered`, `cancelled`, or `rejected`.
-  - Customers can cancel `Pending` orders with a confirmation dialog; cancellation is hidden once `Confirmed` or later.
-- **Role-Aware Order Management (`FarmerOrdersSheet`)**:
-  - **Farmers** load `/api/farmer/orders` and manage `Reject -> rejected` and `Confirm -> Start Processing -> Mark Shipped -> Mark Delivered`.
-  - **Admins** load `/api/admin/orders` and can cancel `Pending`/`Confirmed`/`Processing` orders with a mandatory reason or log provider refund references (orders remain `Refund Pending` until verified payment-gateway webhook confirmation).
+  - Customers can cancel their own `Pending` orders with a confirmation dialog (`role == 'customer'` + ownership enforced on backend); cancellation is hidden once `Confirmed` or later.
+- **Role-Aware Order Management & Authorization (`FarmerOrdersSheet`)**:
+  - **Farmers** load `/api/farmer/orders` (farmer-only role guard; item serialization restricted strictly to that farmer's products even on legacy mixed-farmer rows) and manage `Reject -> rejected` and `Confirm -> Start Processing -> Mark Shipped -> Mark Delivered`.
+  - **Admins** load `/api/admin/orders` (cannot access farmer-specific `/api/farmer/*` endpoints), view live platform GMV excluding `cancelled` and `rejected` orders, cancel `Pending`/`Confirmed`/`Processing` orders with a mandatory reason, or log provider refund references (orders remain `Refund Pending` until verified payment-gateway webhook `POST /api/payments/webhook/refund` settles `refunded`; duplicate webhook retries safely return `HTTP 200` with `duplicate: true` and no duplicate records).
 - **Verification Commands**:
-  - Backend integration suite (isolated `agrismart_test` DB only): `backend\.venv\Scripts\python backend\test_api.py`
+  - Backend integration suite (isolated `agrismart_test` DB only, never touches `agrisokat`): `backend\.venv\Scripts\python backend\test_api.py`
   - Flutter static analysis: `flutter analyze --no-pub`
   - Flutter offline widget & unit tests: `flutter test --no-pub`

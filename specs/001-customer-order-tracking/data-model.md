@@ -33,9 +33,6 @@ User (customer) 1 ──── * Order * ──── 1 User (farmer, nullable)
 | `cancellationReason` | `Text` | Nullable | **NEW**: Mandatory when admin cancels (`pending`/`confirmed`/`processing`, stripped length >= 3); optional for customer/farmer |
 | `customerName` | `String(255)` | Nullable | Existing |
 | `customerMobile` | `String(50)` | Nullable | Existing |
-| `refundActorUserId` | `Integer` | Nullable | Admin user ID who logged manual refund reference |
-| `refundNote` | `Text` | Nullable | Audit/settlement note |
-| `refundConfirmedAt` | `DateTime` | Nullable | Timestamp when verified refund webhook settled `'refunded'` |
 | `createdAt` | `DateTime` | Server default `CURRENT_TIMESTAMP`, not null | Existing |
 | `updatedAt` | `DateTime` | Server default + onupdate `CURRENT_TIMESTAMP`, not null | Existing |
 
@@ -56,13 +53,10 @@ User (customer) 1 ──── * Order * ──── 1 User (farmer, nullable)
 | `quantity` | `Float` | Not null, default `1.0` | Existing |
 | `unitPrice` | `Float` | Not null, default `0.0` | Existing unit price at purchase time (`schema.sql` aligned to `unitPrice`) |
 | `subtotal` | `Float` | Not null, default `0.0` | Existing (`quantity * unitPrice`; `schema.sql` aligned to `subtotal`) |
-| `refundActorUserId` | `Integer` | Nullable | Admin user ID who logged manual refund reference |
-| `refundNote` | `Text` | Nullable | Audit/settlement note |
-| `refundConfirmedAt` | `DateTime` | Nullable | Timestamp when verified refund webhook settled `'refunded'` |
 | `createdAt` | `DateTime` | Server default `CURRENT_TIMESTAMP`, not null | Existing |
 | `updatedAt` | `DateTime` | Server default + onupdate `CURRENT_TIMESTAMP`, not null | Existing |
 
-*Note*: Serialized order payloads enrich each `OrderItem` with optional `unit` and `primaryImage` looked up safely from `Product` when the product still exists (defaulting cleanly to `"kg"` / `"grain"` if deleted). If a legacy/seeded `Order` has zero rows in `order_items`, `OrderService` safely falls back to parsing `Order.itemsJson`.
+*Note*: Serialized order payloads enrich each `OrderItem` with optional `unit` and `primaryImage` looked up safely from `Product` when the product still exists (defaulting cleanly to `"kg"` / `"grain"` if deleted for customer/admin reads). For **farmer reads** (`GET /api/farmer/orders`), items are filtered strictly to products whose DB `Product.farmerId == farmer_id`, preventing legacy mixed-farmer orders or deleted-product entries from exposing another farmer's items. At checkout, both direct-item and cart requests validate `Product` existence, `isAvailable`, `quantity > 0`, and `availableQuantity`, deriving `unitPrice` and `subtotal` strictly from server DB `Product.pricePerKg`. If a legacy/seeded `Order` has zero rows in `order_items`, `OrderService` safely falls back to parsing `Order.itemsJson` (similarly filtered for farmer reads).
 
 ---
 
@@ -86,8 +80,8 @@ User (customer) 1 ──── * Order * ──── 1 User (farmer, nullable)
 |---|---|---|---|
 | `id` | `Integer` | PK, auto-increment | Existing |
 | `orderId` | `Integer` | Not null, indexed | Existing |
-| `paymentId` | `String(255)` | Unique, nullable, indexed | Provider capture payment transaction ID (`pay_...`) set only on verified capture |
-| `refundId` | `String(255)` | Unique, nullable, indexed | Provider refund reference ID (`rfnd_...`), preserved separately from `paymentId` |
+| `paymentId` | `String(255)` | Unique (`uq_payments_paymentId`), nullable, indexed | Provider capture payment transaction ID (`pay_...`) set only on verified capture |
+| `refundId` | `String(255)` | Unique (`uq_payments_refundId`), nullable, indexed | Provider refund reference ID (`rfnd_...`), preserved separately from `paymentId` |
 | `amount` | `Float` | Not null | Existing |
 | `currency` | `String(10)` | Default `'INR'` | Existing |
 | `status` | `String(50)` | Not null, default `'pending'` | Extended values: `pending`, `completed`/`paid`, `refund_pending`, `refunded`, `failed` |
@@ -109,43 +103,45 @@ User (customer) 1 ──── * Order * ──── 1 User (farmer, nullable)
 All status transitions—whether called via `PUT /api/farmer/orders/{id}/status`, `PUT /api/orders/{id}/status`, `POST /api/customer/orders/{id}/cancel`, or `POST /api/admin/orders/{id}/cancel`—MUST flow through `OrderService` role/state validation:
 
 ```text
-             ┌──(customer cancel)────────────────────────► [cancelled] (terminal)
+             ┌──(customer owner cancel)───────────────────► [cancelled] (terminal)
              │
-             ├──(farmer cancel / reject)─────────────────► [rejected] or [cancelled] (terminal)
+             ├──(farmer owner cancel / reject)───────────► [rejected] or [cancelled] (terminal)
              │
-[pending] ───┼──(farmer / admin)──► [confirmed] ──► [processing] ──► [shipped] ──► [delivered] (terminal)
-                                         │                │
-                                         └──(admin + mandatory reason)──► [cancelled] (terminal)
+[pending] ───┼──(farmer owner)──► [confirmed] ──► [processing] ──► [shipped] ──► [delivered] (terminal)
+                                       │                │
+                                       └──(admin + mandatory reason via admin route)──► [cancelled] (terminal)
 ```
 
 | Current Status | Allowed Next Status | Allowed Roles | Additional Validation |
 |---|---|---|---|
-| `pending` | `confirmed` | `farmer` (owner), `admin` | Ownership verified for `farmer` |
-| `pending` | `rejected` | `farmer` (owner), `admin` | Farmer `Reject` button uses `rejected` |
-| `pending` | `cancelled` | `customer` (owner), `farmer` (owner), `admin` | If `admin`, `cancellationReason` stripped length `>= 3` required |
-| `confirmed` | `processing` | `farmer` (owner), `admin` | Ownership verified for `farmer` |
-| `confirmed` | `cancelled` | `admin` ONLY | Mandatory `cancellationReason` (stripped length `>= 3`) across all routes |
-| `processing` | `shipped` | `farmer` (owner), `admin` | Ownership verified for `farmer` |
-| `processing` | `cancelled` | `admin` ONLY | Mandatory `cancellationReason` (stripped length `>= 3`) across all routes |
-| `shipped` | `delivered` | `farmer` (owner), `admin` | Cancellation forbidden for ALL roles |
+| `pending` | `confirmed` | `farmer` (owner ONLY) | `order.farmerId` non-null and equals actor; admins denied (`403`) |
+| `pending` | `rejected` | `farmer` (owner ONLY) | Farmer `Reject` button uses `rejected`; admins denied (`403`) |
+| `pending` | `cancelled` | `customer` (owner via customer cancel), `farmer` (owner via farmer/order route), `admin` (via admin route) | Customer cancel requires `role == 'customer'` and `order.customerId == actor.id`; admin cancel requires `/api/admin/orders/{id}/cancel` and `cancellationReason` stripped length `>= 3` |
+| `confirmed` | `processing` | `farmer` (owner ONLY) | Ownership verified (`order.farmerId == actor.id`); admins denied (`403`) |
+| `confirmed` | `cancelled` | `admin` ONLY | Must call `/api/admin/orders/{id}/cancel` with mandatory `cancellationReason` (stripped length `>= 3`) |
+| `processing` | `shipped` | `farmer` (owner ONLY) | Ownership verified (`order.farmerId == actor.id`); admins denied (`403`) |
+| `processing` | `cancelled` | `admin` ONLY | Must call `/api/admin/orders/{id}/cancel` with mandatory `cancellationReason` (stripped length `>= 3`) |
+| `shipped` | `delivered` | `farmer` (owner ONLY) | Ownership verified (`order.farmerId == actor.id`); cancellation forbidden for ALL roles |
 | `delivered` | *(none)* | — | Terminal state |
 | `cancelled` | *(none)* | — | Terminal state |
 | `rejected` | *(none)* | — | Terminal state |
 
 ### 3.2 Independent Payment / Refund State Machine
 
-All orders—both `COD` and `UPI`—start at checkout with `Order.paymentStatus = 'pending'`. Client endpoints (including `POST /api/payments/record`) cannot mark an order `'paid'`. Only a cryptographically signed provider capture webhook (`POST /api/payments/webhook/capture` with validated amount, currency, status, uniqueness, and HMAC-SHA256 `X-Provider-Signature`) transitions `Order.paymentStatus` to `'paid'`, and only a verified refund webhook (`POST /api/payments/webhook/refund`) transitions `'refund_pending' -> 'refunded'`:
+All orders—both `COD` and `UPI`—start at checkout with `Order.paymentStatus = 'pending'`. Client endpoints (including `POST /api/payments/record`) cannot mark an order `'paid'`. Only a cryptographically signed provider capture webhook (`POST /api/payments/webhook/capture` with validated amount, `'INR'` currency, status, uniqueness, and HMAC-SHA256 `X-Provider-Signature`) transitions `Order.paymentStatus` to `'paid'`, and only a verified refund webhook (`POST /api/payments/webhook/refund`) transitions `'refund_pending' -> 'refunded'`. Exact duplicate retries (same `orderId` + matching `providerPaymentId` or `providerRefundId`) safely return **`200 OK` (`duplicate: true`)** with zero duplicate records or notifications.
 
 | Trigger | Prior `Order.paymentStatus` | Resulting `Order.paymentStatus` | `Payment` Table Synchronization |
 |---|---|---|---|
 | Checkout (`COD` or `UPI`) | — | `pending` | Both payment methods start uncaptured (`pending`) |
 | `POST /api/payments/record` (client intent) | `pending` | `pending` | Upserts/records `'pending'` `Payment` intent (`409` if already paid/settled, `400` on amount mismatch) |
-| Verified capture webhook (`captured`/`paid`) | `pending` / `failed` | `paid` | Requires valid HMAC-SHA256 signature, exact `totalAmount` & `'INR'`, unique `providerPaymentId` (`409` on replay) |
+| Verified capture webhook (`captured`/`paid`/`succeeded`) | `pending` / `failed` | `paid` | Requires valid HMAC-SHA256 signature, exact `totalAmount` & `'INR'`, unique `providerPaymentId`; locks rows (`with_for_update()`) |
+| Exact duplicate capture webhook retry (`same orderId + same providerPaymentId`) | `paid` / `refund_pending` / `refunded` | *(Unchanged)* | Returns **`200 OK` (`duplicate: true`)** with zero duplicate `Payment` rows or `Notification`s |
 | Order `cancelled` or `rejected` | `paid` | `refund_pending` | Updates captured `Payment` rows to `'refund_pending'`; never sets `'refunded'` |
 | Order `cancelled` or `rejected` | `pending` (COD or uncaptured UPI) | `pending` | No refund required; stays unpaid (`refund_pending` never set) |
 | Manual admin `/api/payments/refund/confirm` | `refund_pending` | `refund_pending` | Enforces unique `refundId` (`409`) and logs `refundActorUserId`/`refundNote`, returning **`501`** without live gateway verification |
-| Verified refund webhook (`refunded`) | `refund_pending` | `refunded` | Requires valid HMAC-SHA256 `X-Provider-Signature` and unique `providerRefundId`; preserves original capture `paymentId` and sets `refundId` & `refundConfirmedAt` |
-| Capture/refund webhook when invalid state | Unexpected state | *(Rejected)* | Returns `400` (lifecycle/amount mismatch), `401` (invalid signature), `409` (duplicate), or `501` (unconfigured webhook secret) |
+| Verified refund webhook (`refunded`/`processed`/`settled`) | `refund_pending` | `refunded` | Requires valid HMAC-SHA256 `X-Provider-Signature` and unique `providerRefundId`; preserves original capture `paymentId` and sets `refundId` & `refundConfirmedAt` |
+| Exact duplicate refund webhook retry (`same orderId + same providerRefundId`) | `refunded` | `refunded` | Returns **`200 OK` (`duplicate: true`)** with zero duplicate `Payment` rows or `Notification`s |
+| Webhook with invalid signature, mismatch, or conflict | Any | *(Rejected)* | Returns `400` (lifecycle/currency/amount mismatch), `401` (invalid signature), `404` (missing order), `409` (conflicting ID / cross-order reuse), or `501` (unconfigured webhook secret) |
 
 ---
 

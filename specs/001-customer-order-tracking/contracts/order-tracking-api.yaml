@@ -181,7 +181,7 @@ components:
           type: string
           maxLength: 500
           nullable: true
-          description: Mandatory (trimmed length >= 3) whenever an admin transitions status to cancelled via any route.
+          description: Optional rejection/cancellation note from the assigned farmer (admins receive 403 on farmer routes and must use POST /api/admin/orders/{id}/cancel).
 
     RefundConfirmRequest:
       type: object
@@ -197,6 +197,32 @@ components:
         note:
           type: string
           nullable: true
+
+    PaymentRecordRequest:
+      type: object
+      required: [orderId, amount]
+      properties:
+        orderId:
+          type: integer
+        amount:
+          type: number
+          format: float
+        method:
+          type: string
+          default: COD
+
+    PaymentRecordResponse:
+      type: object
+      required: [success, message, paymentId, paymentStatus]
+      properties:
+        success:
+          type: boolean
+        message:
+          type: string
+        paymentId:
+          type: integer
+        paymentStatus:
+          $ref: '#/components/schemas/PaymentStatus'
 
     PaymentCaptureWebhookRequest:
       type: object
@@ -219,6 +245,70 @@ components:
           default: captured
         razorpayOrderId:
           type: string
+          nullable: true
+
+    RefundWebhookRequest:
+      allOf:
+        - $ref: '#/components/schemas/RefundConfirmRequest'
+        - type: object
+          properties:
+            status:
+              type: string
+              default: refunded
+
+    WebhookOrderSnapshot:
+      type: object
+      required: [id, orderNumber, status, paymentStatus]
+      properties:
+        id:
+          type: integer
+        orderNumber:
+          type: string
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        paymentStatus:
+          $ref: '#/components/schemas/PaymentStatus'
+
+    WebhookPaymentSnapshot:
+      type: object
+      required: [id, orderId, amount, status, method]
+      properties:
+        id:
+          type: integer
+        orderId:
+          type: integer
+        paymentId:
+          type: string
+          nullable: true
+        refundId:
+          type: string
+          nullable: true
+        amount:
+          type: number
+          format: float
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+        method:
+          type: string
+        refundConfirmedAt:
+          type: string
+          nullable: true
+
+    PaymentWebhookResponse:
+      type: object
+      required: [success, duplicate, message, order]
+      properties:
+        success:
+          type: boolean
+        duplicate:
+          type: boolean
+          description: True when an exact duplicate webhook retry (same orderId and matching providerPaymentId/providerRefundId) was safely acknowledged with zero duplicate Payment records or notifications.
+        message:
+          type: string
+        order:
+          $ref: '#/components/schemas/WebhookOrderSnapshot'
+        payment:
+          $ref: '#/components/schemas/WebhookPaymentSnapshot'
           nullable: true
 
     ErrorEnvelope:
@@ -346,7 +436,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '403':
-          description: Order belongs to another customer
+          description: Caller lacks customer role or order belongs to another user
           content:
             application/json:
               schema:
@@ -360,7 +450,7 @@ paths:
 
   /api/farmer/orders/{id}/status:
     put:
-      summary: Update order lifecycle status with strict role/transition enforcement
+      summary: Update order lifecycle status with strict farmer-only role/ownership/transition enforcement
       security:
         - BearerAuth: []
       parameters:
@@ -378,14 +468,25 @@ paths:
       responses:
         '200':
           description: Order status updated and OrderStatusEvent recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  order:
+                    $ref: '#/components/schemas/CustomerOrderDetail'
         '400':
-          description: Invalid state transition or missing mandatory admin cancellation reason
+          description: Invalid state transition or terminal order
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '403':
-          description: Farmer does not own this order or lacks permission for requested transition
+          description: Caller lacks farmer role (including admin/customer) or farmer does not own this order (including unassigned farmerId=null)
           content:
             application/json:
               schema:
@@ -417,6 +518,17 @@ paths:
       responses:
         '200':
           description: Order cancelled by admin; paid orders move to refund_pending
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  order:
+                    $ref: '#/components/schemas/CustomerOrderDetail'
         '400':
           description: Order is Shipped/Delivered/terminal or cancellation reason missing/whitespace
           content:
@@ -441,21 +553,47 @@ paths:
       summary: Record pending payment intent (never marks order or payment as paid)
       security:
         - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentRecordRequest'
       responses:
         '200':
           description: Payment intent recorded in pending status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentRecordResponse'
         '400':
           description: Amount mismatch with order total
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '403':
           description: Order does not belong to caller
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '404':
           description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '409':
           description: Payment already captured or settled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
 
   /api/payments/webhook/capture:
     post:
-      summary: Cryptographically verified payment-provider webhook to mark paymentStatus = paid
+      summary: Cryptographically verified payment-provider webhook to mark paymentStatus = paid (idempotent)
       parameters:
         - in: header
           name: X-Provider-Signature
@@ -471,17 +609,51 @@ paths:
               $ref: '#/components/schemas/PaymentCaptureWebhookRequest'
       responses:
         '200':
-          description: Payment captured/verified and Order.paymentStatus transitioned to paid
+          description: >
+            Payment captured and verified (Order.paymentStatus -> paid), failure recorded (failed),
+            intermediate non-capture state acknowledged without marking paid, OR exact duplicate capture
+            webhook retry (same orderId and matching providerPaymentId already captured/settled) safely
+            acknowledged with duplicate=true and zero duplicate Payment or Notification rows.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentWebhookResponse'
         '400':
-          description: Amount mismatch, currency mismatch, or cancelled/rejected order state
+          description: Invalid providerPaymentId, unsupported currency (non-INR), amount mismatch, or cancelled/rejected uncaptured order state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '401':
-          description: Missing or invalid webhook signature
+          description: Missing or invalid X-Provider-Signature webhook signature
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '404':
           description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '409':
-          description: Duplicate capture webhook or paymentId already linked
+          description: Conflicting providerPaymentId on an already-captured order or providerPaymentId linked to another order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '422':
+          description: Invalid capture webhook JSON payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '501':
-          description: Webhook secret not configured
+          description: PAYMENT_GATEWAY_WEBHOOK_SECRET not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
 
   /api/payments/refund/confirm:
     post:
@@ -528,7 +700,7 @@ paths:
 
   /api/payments/webhook/refund:
     post:
-      summary: Cryptographically verified payment-provider webhook to transition refund_pending -> refunded
+      summary: Cryptographically verified payment-provider webhook to transition refund_pending -> refunded (idempotent)
       parameters:
         - in: header
           name: X-Provider-Signature
@@ -541,30 +713,50 @@ paths:
         content:
           application/json:
             schema:
-              allOf:
-                - $ref: '#/components/schemas/RefundConfirmRequest'
-                - type: object
-                  properties:
-                    status:
-                      type: string
-                      default: refunded
+              $ref: '#/components/schemas/RefundWebhookRequest'
       responses:
         '200':
-          description: Payment status transitioned from refund_pending to refunded
+          description: >
+            Refund settled via verified provider webhook (refund_pending -> refunded), non-settled
+            intermediate status acknowledged leaving refund_pending, OR exact duplicate refund webhook retry
+            (same orderId and matching providerRefundId already refunded) safely acknowledged with
+            duplicate=true and zero duplicate Payment or Notification rows.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentWebhookResponse'
+        '400':
+          description: Invalid providerRefundId or order paymentStatus is not refund_pending (e.g., pending, failed, or paid)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '401':
-          description: Missing or invalid webhook signature
+          description: Missing or invalid X-Provider-Signature webhook signature
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Order not found
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
-          description: Duplicate providerRefundId across orders
+          description: Conflicting providerRefundId (cross-order reuse, collision with capture paymentId, or order already refunded with a different refundId)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '422':
+          description: Invalid refund webhook JSON payload
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '501':
-          description: Webhook secret not configured
+          description: PAYMENT_GATEWAY_WEBHOOK_SECRET not configured
           content:
             application/json:
               schema:

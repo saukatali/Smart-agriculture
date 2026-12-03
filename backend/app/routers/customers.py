@@ -1,5 +1,5 @@
 from typing import Optional
-from fastapi import APIRouter, Body, Depends, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database.connection import get_db
@@ -129,6 +129,11 @@ def cancel_my_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if (current_user.role or "").strip().lower() != "customer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Only customer accounts may cancel orders here.",
+        )
     return OrderService.cancel_order_by_customer(
         db,
         customer_user=current_user,

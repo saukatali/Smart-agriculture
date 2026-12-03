@@ -1,3 +1,4 @@
+import math
 from typing import Optional, Any
 from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
@@ -23,6 +24,28 @@ class OrderCreate(BaseModel):
     customerName: Optional[str] = "Priya Sharma"
     customerMobile: Optional[str] = "+91 98765 43212"
     directItem: Optional[dict[str, Any]] = None
+
+    @field_validator("directItem")
+    @classmethod
+    def sanitize_direct_item(cls, v: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if v is None:
+            return None
+        if not isinstance(v, dict):
+            raise ValueError("directItem must be a valid object.")
+        raw_pid = v.get("productId")
+        if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+            raise ValueError("directItem.productId must be a valid positive integer.")
+        raw_qty = v.get("quantity")
+        if isinstance(raw_qty, bool) or raw_qty is None:
+            raise ValueError("directItem.quantity must be a positive number.")
+        try:
+            qty = float(raw_qty)
+        except (TypeError, ValueError):
+            raise ValueError("directItem.quantity must be numeric.")
+        if math.isnan(qty) or math.isinf(qty) or qty <= 0:
+            raise ValueError("directItem.quantity must be greater than 0.")
+        # Ignore any client-submitted price, unitPrice, subtotal, total, or farmerId
+        return {"productId": raw_pid, "quantity": qty}
 
 
 class OrderStatusUpdate(BaseModel):
