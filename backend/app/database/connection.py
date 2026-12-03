@@ -92,6 +92,122 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def _get_table_columns(conn, table_name: str) -> dict[str, dict]:
+    rows = conn.execute(
+        text(
+            "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE "
+            "FROM information_schema.columns "
+            "WHERE table_schema = DATABASE() AND table_name = :table_name"
+        ),
+        {"table_name": table_name},
+    ).fetchall()
+    return {
+        row[0]: {
+            "data_type": (row[1] or "").lower(),
+            "column_type": (row[2] or "").lower(),
+        }
+        for row in rows
+    }
+
+
+def _add_missing_columns(conn, table_name: str, cols: dict[str, dict], specs: dict[str, str]) -> set[str]:
+    added: set[str] = set()
+    for col_name, col_def in specs.items():
+        if col_name not in cols:
+            conn.execute(text(f"ALTER TABLE `{table_name}` ADD COLUMN `{col_name}` {col_def}"))
+            added.add(col_name)
+    return added
+
+
+def _ensure_enum_values(
+    conn,
+    table_name: str,
+    col_name: str,
+    cols: dict[str, dict],
+    required_values: tuple[str, ...],
+    new_enum_def: str,
+) -> None:
+    meta = cols.get(col_name)
+    if not meta or meta["data_type"] != "enum":
+        return
+    col_type = meta["column_type"]
+    if any(f"'{val}'" not in col_type for val in required_values):
+        conn.execute(text(f"ALTER TABLE `{table_name}` MODIFY COLUMN `{col_name}` {new_enum_def}"))
+
+
+def ensure_order_tracking_columns(target_engine=engine) -> None:
+    """
+    Idempotently upgrades existing MySQL 8.0 / TiDB schemas (including older `schema.sql`
+    installations) scoped strictly to `DATABASE()` while preserving all existing rows.
+    """
+    with target_engine.begin() as conn:
+        orders_cols = _get_table_columns(conn, "orders")
+        if orders_cols:
+            _add_missing_columns(
+                conn,
+                "orders",
+                orders_cols,
+                {
+                    "cancellationReason": "TEXT NULL",
+                    "itemsJson": "LONGTEXT NULL",
+                },
+            )
+            _ensure_enum_values(
+                conn,
+                "orders",
+                "status",
+                orders_cols,
+                ("processing", "rejected"),
+                "ENUM('pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled', 'rejected') NOT NULL DEFAULT 'pending'",
+            )
+            _ensure_enum_values(
+                conn,
+                "orders",
+                "paymentStatus",
+                orders_cols,
+                ("refund_pending",),
+                "ENUM('pending', 'paid', 'refund_pending', 'refunded', 'failed') NOT NULL DEFAULT 'pending'",
+            )
+
+        order_item_cols = _get_table_columns(conn, "order_items")
+        if order_item_cols:
+            added_items = _add_missing_columns(
+                conn,
+                "order_items",
+                order_item_cols,
+                {
+                    "unitPrice": "FLOAT NOT NULL DEFAULT 0",
+                    "subtotal": "FLOAT NOT NULL DEFAULT 0",
+                },
+            )
+            if "unitPrice" in added_items and "price" in order_item_cols:
+                conn.execute(text("UPDATE `order_items` SET `unitPrice` = COALESCE(`price`, 0)"))
+            if "subtotal" in added_items and "total" in order_item_cols:
+                conn.execute(text("UPDATE `order_items` SET `subtotal` = COALESCE(`total`, 0)"))
+
+        payment_cols = _get_table_columns(conn, "payments")
+        if payment_cols:
+            _ensure_enum_values(
+                conn,
+                "payments",
+                "status",
+                payment_cols,
+                ("refund_pending",),
+                "ENUM('pending', 'completed', 'paid', 'refund_pending', 'refunded', 'failed') NOT NULL DEFAULT 'pending'",
+            )
+            _add_missing_columns(
+                conn,
+                "payments",
+                payment_cols,
+                {
+                    "refundId": "VARCHAR(255) NULL",
+                    "refundActorUserId": "INT NULL",
+                    "refundNote": "TEXT NULL",
+                    "refundConfirmedAt": "DATETIME NULL",
+                },
+            )
+
+
 def check_db_connection() -> bool:
     try:
         with engine.connect() as conn:

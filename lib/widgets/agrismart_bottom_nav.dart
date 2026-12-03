@@ -1,15 +1,27 @@
 import 'package:flutter/material.dart';
+import '../models/models.dart';
+import '../services/auth_service.dart';
 import '../theme/app_colors.dart';
 
 class AgriSmartBottomNav extends StatelessWidget {
   final int currentIndex;
   final ValueChanged<int> onTap;
+  final AppRole? activeRole;
 
   const AgriSmartBottomNav({
     super.key,
     required this.currentIndex,
     required this.onTap,
+    this.activeRole,
   });
+
+  String _thirdTabLabel() {
+    final role = activeRole ??
+        (AuthService().isAuthenticated ? AuthService().currentRole : null);
+    if (role == AppRole.farmer) return 'Farm';
+    if (role == AppRole.admin) return 'Market';
+    return 'Orders';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -29,7 +41,7 @@ class AgriSmartBottomNav extends StatelessWidget {
             children: [
               _buildNavItem(0, Icons.home_outlined, Icons.home, 'Home'),
               _buildNavItem(1, Icons.explore_outlined, Icons.explore, 'Explore'),
-              _buildNavItem(2, Icons.shopping_bag_outlined, Icons.shopping_bag, 'Orders'),
+              _buildNavItem(2, Icons.shopping_bag_outlined, Icons.shopping_bag, _thirdTabLabel()),
               _buildNavItem(3, Icons.insights_outlined, Icons.insights, 'Insights'),
               _buildNavItem(4, Icons.person_outline, Icons.person, 'Profile'),
             ],

@@ -1,5 +1,5 @@
 from typing import Optional
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Body, Depends, status
 from sqlalchemy.orm import Session
 
 from app.database.connection import get_db
@@ -8,7 +8,7 @@ from app.models.farmer import FarmerProfile
 from app.services.product_service import ProductService
 from app.services.order_service import OrderService
 from app.schemas.cart import AddToCartRequest, UpdateCartRequest
-from app.schemas.order import OrderCreate
+from app.schemas.order import CustomerCancelRequest, OrderCreate
 from app.dependencies.authentication import get_current_user
 
 router = APIRouter(prefix="/api/customer", tags=["Customer Marketplace"])
@@ -102,10 +102,36 @@ def checkout(
     return OrderService.create_order(db, current_user.id, data)
 
 
-@router.get("/orders", summary="Get customer's past orders")
+@router.get("/orders", summary="Get customer's past and active orders")
 def get_my_orders(
+    status: Optional[str] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    orders = OrderService.get_customer_orders(db, current_user.id)
+    orders = OrderService.get_customer_orders(db, current_user.id, status_filter=status)
     return {"success": True, "count": len(orders), "orders": orders}
+
+
+@router.get("/orders/{id}", summary="Get single order details and live tracking timeline")
+def get_my_order_detail(
+    id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    order = OrderService.get_customer_order_detail(db, current_user.id, id)
+    return {"success": True, "order": order}
+
+
+@router.post("/orders/{id}/cancel", summary="Cancel a customer-owned Pending order")
+def cancel_my_order(
+    id: int,
+    data: Optional[CustomerCancelRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return OrderService.cancel_order_by_customer(
+        db,
+        customer_user=current_user,
+        order_id=id,
+        reason=data.reason if data else None,
+    )

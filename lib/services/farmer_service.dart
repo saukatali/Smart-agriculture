@@ -34,11 +34,20 @@ class FarmerService {
     return await ApiClient.get(ApiEndpoints.farmerOrders);
   }
 
-  /// Update order fulfillment status ('confirmed', 'shipped', 'delivered', 'cancelled')
-  Future<ApiResponse> updateOrderStatus(int orderId, String status) async {
+  /// Update order fulfillment status ('confirmed', 'processing', 'shipped', 'delivered', 'rejected', 'cancelled')
+  Future<ApiResponse> updateOrderStatus(
+    int orderId,
+    String status, {
+    String? reason,
+  }) async {
+    final body = <String, dynamic>{'status': status};
+    final trimmed = reason?.trim();
+    if (trimmed != null && trimmed.isNotEmpty) {
+      body['reason'] = trimmed;
+    }
     return await ApiClient.put(
       ApiEndpoints.farmerOrderStatus(orderId),
-      body: {'status': status},
+      body: body,
     );
   }
 }

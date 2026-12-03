@@ -45,6 +45,8 @@ class ApiEndpoints {
   static String customerCartItem(int id) => '$baseUrl/customer/cart/$id';
   static String get customerCheckout => '$baseUrl/customer/checkout';
   static String get customerOrders => '$baseUrl/customer/orders';
+  static String customerOrderById(int id) => '$baseUrl/customer/orders/$id';
+  static String customerOrderCancel(int id) => '$baseUrl/customer/orders/$id/cancel';
 
   // Admin
   static String get adminDashboard => '$baseUrl/admin/dashboard';
@@ -53,6 +55,7 @@ class ApiEndpoints {
   static String get adminCompliance => '$baseUrl/admin/compliance';
   static String adminComplianceRenew(int id) => '$baseUrl/admin/compliance/$id/renew';
   static String get adminOrders => '$baseUrl/admin/orders';
+  static String adminOrderCancel(int id) => '$baseUrl/admin/orders/$id/cancel';
   static String get adminBroadcast => '$baseUrl/admin/broadcast';
 
   // Insights
@@ -63,4 +66,7 @@ class ApiEndpoints {
   // Notifications
   static String get notifications => '$baseUrl/notifications';
   static String notificationRead(int id) => '$baseUrl/notifications/$id/read';
+
+  // Payments
+  static String get paymentRefundConfirm => '$baseUrl/payments/refund/confirm';
 }

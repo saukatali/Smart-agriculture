@@ -130,8 +130,9 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `status` ENUM('pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled', 'rejected') NOT NULL DEFAULT 'pending',
   `deliveryAddress` TEXT DEFAULT NULL,
   `paymentMethod` VARCHAR(100) DEFAULT 'COD',
-  `paymentStatus` ENUM('pending', 'paid', 'refunded', 'failed') NOT NULL DEFAULT 'pending',
+  `paymentStatus` ENUM('pending', 'paid', 'refund_pending', 'refunded', 'failed') NOT NULL DEFAULT 'pending',
   `itemsJson` LONGTEXT DEFAULT NULL,
+  `cancellationReason` TEXT DEFAULT NULL,
   `customerName` VARCHAR(255) DEFAULT NULL,
   `customerMobile` VARCHAR(50) DEFAULT NULL,
   `createdAt` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -149,26 +150,49 @@ CREATE TABLE IF NOT EXISTS `order_items` (
   `productId` INT DEFAULT NULL,
   `productName` VARCHAR(255) NOT NULL,
   `quantity` FLOAT NOT NULL DEFAULT 1,
-  `price` FLOAT NOT NULL DEFAULT 0,
-  `total` FLOAT NOT NULL DEFAULT 0,
+  `unitPrice` FLOAT NOT NULL DEFAULT 0,
+  `subtotal` FLOAT NOT NULL DEFAULT 0,
   `createdAt` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updatedAt` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   FOREIGN KEY (`orderId`) REFERENCES `orders`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- 9b. Order Status Events Table (Tracking Timeline)
+CREATE TABLE IF NOT EXISTS `order_status_events` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `orderId` INT NOT NULL,
+  `status` VARCHAR(50) NOT NULL,
+  `actorUserId` INT DEFAULT NULL,
+  `actorRole` VARCHAR(50) DEFAULT NULL,
+  `note` TEXT DEFAULT NULL,
+  `createdAt` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (`orderId`) REFERENCES `orders`(`id`) ON DELETE CASCADE,
+  INDEX `idx_order_events_order` (`orderId`),
+  INDEX `idx_order_events_status` (`status`)
 ) ENGINE=InnoDB;
 
 -- 10. Payments Table
 CREATE TABLE IF NOT EXISTS `payments` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `orderId` INT NOT NULL,
-  `userId` INT NOT NULL,
+  `userId` INT DEFAULT NULL,
+  `paymentId` VARCHAR(255) DEFAULT NULL,
+  `refundId` VARCHAR(255) DEFAULT NULL,
   `amount` FLOAT NOT NULL DEFAULT 0,
-  `paymentMethod` VARCHAR(100) DEFAULT 'UPI',
-  `transactionId` VARCHAR(255) DEFAULT NULL,
-  `status` ENUM('pending', 'completed', 'failed', 'refunded') NOT NULL DEFAULT 'completed',
+  `currency` VARCHAR(10) DEFAULT 'INR',
+  `status` ENUM('pending', 'completed', 'paid', 'refund_pending', 'refunded', 'failed') NOT NULL DEFAULT 'pending',
+  `method` VARCHAR(50) DEFAULT 'COD',
+  `razorpayOrderId` VARCHAR(255) DEFAULT NULL,
+  `signature` VARCHAR(255) DEFAULT NULL,
+  `refundActorUserId` INT DEFAULT NULL,
+  `refundNote` TEXT DEFAULT NULL,
+  `refundConfirmedAt` DATETIME DEFAULT NULL,
   `createdAt` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updatedAt` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   FOREIGN KEY (`orderId`) REFERENCES `orders`(`id`) ON DELETE CASCADE,
-  FOREIGN KEY (`userId`) REFERENCES `users`(`id`) ON DELETE CASCADE
+  INDEX `idx_payments_order` (`orderId`),
+  UNIQUE KEY `uq_payments_paymentId` (`paymentId`),
+  UNIQUE KEY `uq_payments_refundId` (`refundId`)
 ) ENGINE=InnoDB;
 
 -- 11. Notifications Table

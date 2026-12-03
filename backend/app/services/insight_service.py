@@ -47,27 +47,21 @@ class InsightService:
         # 1. Total revenue
         rev_result = db.query(func.coalesce(func.sum(Order.totalAmount), 0)).filter(
             Order.farmerId == farmer_id,
-            Order.status != "cancelled"
+            Order.status.notin_(["cancelled", "rejected"])
         ).scalar()
         total_rev = float(rev_result or 0.0)
-        if total_rev == 0:
-            total_rev = 72450.0
 
         # 2. Products count
         prod_count = db.query(Product).filter(
             Product.farmerId == farmer_id,
             Product.isAvailable == True
         ).count()
-        if prod_count == 0:
-            prod_count = 16
 
         # 3. Pending orders
         pending_count = db.query(Order).filter(
             Order.farmerId == farmer_id,
             Order.status == "pending"
         ).count()
-        if pending_count == 0:
-            pending_count = 5
 
         # 4. Profile
         farmer_profile = db.query(FarmerProfile).filter(FarmerProfile.userId == farmer_id).first()
@@ -212,8 +206,14 @@ class InsightService:
     @staticmethod
     def mark_notification_read(db: Session, notif_id: int, user_id: int) -> bool:
         n = db.query(Notification).filter(Notification.id == notif_id).first()
-        if n:
-            n.isRead = True
-            db.commit()
+        if not n:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
+        if n.userId is not None and n.userId != user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Cannot update another user's notification.",
+            )
+        n.isRead = True
+        db.commit()
         return True
 

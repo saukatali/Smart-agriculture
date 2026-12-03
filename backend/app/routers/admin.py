@@ -4,8 +4,9 @@ from pydantic import BaseModel
 
 from app.database.connection import get_db
 from app.services.insight_service import InsightService
+from app.services.order_service import OrderService
 from app.schemas.insight import BroadcastAlertRequest
-from app.models.order import Order
+from app.schemas.order import AdminCancelRequest
 from app.models.user import User
 from app.dependencies.authentication import require_admin
 
@@ -69,13 +70,28 @@ def renew_supplier(
     return InsightService.renew_supplier_compliance(db, id)
 
 
-@router.get("/orders", summary="Get all platform logistics orders")
+@router.get("/orders", summary="Get all platform logistics orders with items and payment status")
 def get_admin_orders(
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    orders = db.query(Order).order_by(Order.id.desc()).limit(50).all()
+    orders = OrderService.get_all_orders_enriched(db, limit=50)
     return {"success": True, "count": len(orders), "orders": orders}
+
+
+@router.post("/orders/{id}/cancel", summary="Admin cancellation for Pending, Confirmed, or Processing orders with mandatory reason")
+def cancel_admin_order(
+    id: int,
+    data: AdminCancelRequest,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    return OrderService.cancel_order_by_admin(
+        db,
+        admin_user=current_user,
+        order_id=id,
+        reason=data.reason,
+    )
 
 
 @router.post("/broadcast", summary="Broadcast weather warning or system advisory to all users")

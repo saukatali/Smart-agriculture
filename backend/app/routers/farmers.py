@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database.connection import get_db
@@ -56,7 +56,13 @@ def update_farmer_product(
     current_user: User = Depends(require_role(["farmer"])),
     db: Session = Depends(get_db),
 ):
-    product = ProductService.update_product(db, id, data)
+    product = ProductService.update_product(
+        db,
+        id,
+        data,
+        actor_id=current_user.id,
+        actor_role=current_user.role,
+    )
     return {"success": True, "message": "Product updated successfully!", "product": product}
 
 
@@ -66,7 +72,12 @@ def delete_farmer_product(
     current_user: User = Depends(require_role(["farmer"])),
     db: Session = Depends(get_db),
 ):
-    deleted = ProductService.delete_product(db, id)
+    deleted = ProductService.delete_product(
+        db,
+        id,
+        actor_id=current_user.id,
+        actor_role=current_user.role,
+    )
     return {"success": deleted, "message": "Product deleted successfully."}
 
 
@@ -75,15 +86,32 @@ def get_farmer_orders(
     current_user: User = Depends(require_role(["farmer"])),
     db: Session = Depends(get_db),
 ):
+    if (current_user.role or "").strip().lower() != "farmer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Only farmer accounts may view farmer-scoped orders. Use /api/admin/orders for platform orders.",
+        )
     orders = OrderService.get_farmer_orders(db, current_user.id)
     return {"success": True, "count": len(orders), "orders": orders}
 
 
-@router.put("/orders/{id}/status", summary="Update order lifecycle status (pending -> confirmed -> shipped -> delivered)")
+@router.put("/orders/{id}/status", summary="Update order lifecycle status (pending -> confirmed -> processing -> shipped -> delivered)")
 def update_farmer_order_status(
     id: int,
     data: OrderStatusUpdate,
     current_user: User = Depends(require_role(["farmer"])),
     db: Session = Depends(get_db),
 ):
-    return OrderService.update_order_status(db, id, data.status)
+    if (current_user.role or "").strip().lower() != "farmer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Only the assigned farmer may update fulfillment status here.",
+        )
+    return OrderService.update_order_status(
+        db,
+        order_id=id,
+        new_status=data.status,
+        actor_user=current_user,
+        reason=data.reason,
+        allow_admin_cancel=False,
+    )

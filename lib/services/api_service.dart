@@ -80,8 +80,12 @@ class ApiService {
 
   Future<ApiResponse> getFarmerOrders() => _farmer.getOrders();
 
-  Future<ApiResponse> updateOrderStatus(int orderId, String status) =>
-      _farmer.updateOrderStatus(orderId, status);
+  Future<ApiResponse> updateOrderStatus(
+    int orderId,
+    String status, {
+    String? reason,
+  }) =>
+      _farmer.updateOrderStatus(orderId, status, reason: reason);
 
   // -------------------------------------------------------------
   // CUSTOMER / MARKETPLACE
@@ -129,7 +133,14 @@ class ApiService {
         directItem: directItem,
       );
 
-  Future<ApiResponse> getCustomerOrders() => _customer.getOrders();
+  Future<ApiResponse> getCustomerOrders({String? statusFilter}) =>
+      _customer.getOrders(statusFilter: statusFilter);
+
+  Future<ApiResponse> getCustomerOrderById(int orderId) =>
+      _customer.getOrderById(orderId);
+
+  Future<ApiResponse> cancelCustomerOrder(int orderId, {String? reason}) =>
+      _customer.cancelOrder(orderId, reason: reason);
 
   // -------------------------------------------------------------
   // ADMIN CONTROL CENTER
@@ -147,6 +158,18 @@ class ApiService {
       _admin.renewSupplierCompliance(supplierId);
 
   Future<ApiResponse> getAdminOrders() => _admin.getAllOrders();
+
+  Future<ApiResponse> getAllOrders() => _admin.getAllOrders();
+
+  Future<ApiResponse> cancelAdminOrder(int orderId, String reason) =>
+      _admin.cancelOrder(orderId, reason);
+
+  Future<ApiResponse> confirmOrderRefund(
+    int orderId,
+    String providerRefundId, {
+    String? note,
+  }) =>
+      _admin.confirmOrderRefund(orderId, providerRefundId, note: note);
 
   Future<ApiResponse> broadcastAlert(String title, String message, {String targetRole = 'all'}) =>
       _admin.broadcastAlert(title, message, targetRole: targetRole);

@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import settings
-from app.database.connection import engine, check_db_connection, has_ssl
+from app.database.connection import engine, check_db_connection, ensure_order_tracking_columns, has_ssl
 from app.database.seeder import seed_database_if_empty
 from app.database.base import Base
 import app.models  # noqa: F401 - register all SQLAlchemy models
@@ -43,6 +43,7 @@ async def lifespan(app: FastAPI):
 
     try:
         Base.metadata.create_all(bind=engine)
+        ensure_order_tracking_columns(engine)
     except Exception as e:
         print(f"⚠️ [Database] Schema check notice: {e}")
 

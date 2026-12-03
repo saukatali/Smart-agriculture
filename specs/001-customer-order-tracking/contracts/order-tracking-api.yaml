@@ -198,6 +198,29 @@ components:
           type: string
           nullable: true
 
+    PaymentCaptureWebhookRequest:
+      type: object
+      required: [orderId, providerPaymentId, amount]
+      properties:
+        orderId:
+          type: integer
+        providerPaymentId:
+          type: string
+          minLength: 3
+          maxLength: 255
+        amount:
+          type: number
+          format: float
+        currency:
+          type: string
+          default: INR
+        status:
+          type: string
+          default: captured
+        razorpayOrderId:
+          type: string
+          nullable: true
+
     ErrorEnvelope:
       type: object
       required: [detail]
@@ -225,7 +248,7 @@ paths:
           required: false
           schema:
             type: string
-            description: Optional filter (`all`, `active`, `delivered`, `cancelled`, `rejected`, or exact status)
+            description: Optional filter (`all`, `active`, `delivered`, `cancelled_rejected`, `terminated`, or exact status)
       responses:
         '200':
           description: Customer orders retrieved
@@ -413,9 +436,56 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
 
+  /api/payments/record:
+    post:
+      summary: Record pending payment intent (never marks order or payment as paid)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Payment intent recorded in pending status
+        '400':
+          description: Amount mismatch with order total
+        '403':
+          description: Order does not belong to caller
+        '404':
+          description: Order not found
+        '409':
+          description: Payment already captured or settled
+
+  /api/payments/webhook/capture:
+    post:
+      summary: Cryptographically verified payment-provider webhook to mark paymentStatus = paid
+      parameters:
+        - in: header
+          name: X-Provider-Signature
+          required: true
+          schema:
+            type: string
+          description: Hex HMAC-SHA256 digest of raw JSON request body signed with PAYMENT_GATEWAY_WEBHOOK_SECRET
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentCaptureWebhookRequest'
+      responses:
+        '200':
+          description: Payment captured/verified and Order.paymentStatus transitioned to paid
+        '400':
+          description: Amount mismatch, currency mismatch, or cancelled/rejected order state
+        '401':
+          description: Missing or invalid webhook signature
+        '404':
+          description: Order not found
+        '409':
+          description: Duplicate capture webhook or paymentId already linked
+        '501':
+          description: Webhook secret not configured
+
   /api/payments/refund/confirm:
     post:
-      summary: Confirm refund settlement after verified payment provider confirmation
+      summary: Log refund reference for auditability (returns 501 leaving refund_pending until gateway/webhook confirmation)
       security:
         - BearerAuth: []
       requestBody:
@@ -425,8 +495,6 @@ paths:
             schema:
               $ref: '#/components/schemas/RefundConfirmRequest'
       responses:
-        '200':
-          description: Payment status transitioned from refund_pending to refunded
         '400':
           description: Order paymentStatus is not refund_pending or providerRefundId invalid/whitespace
           content:
@@ -441,6 +509,62 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '404':
           description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Refund reference ID already linked to another order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '501':
+          description: Live gateway verification not configured; refund audit reference logged and paymentStatus remains refund_pending
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/payments/webhook/refund:
+    post:
+      summary: Cryptographically verified payment-provider webhook to transition refund_pending -> refunded
+      parameters:
+        - in: header
+          name: X-Provider-Signature
+          required: true
+          schema:
+            type: string
+          description: Hex HMAC-SHA256 digest of raw JSON request body signed with PAYMENT_GATEWAY_WEBHOOK_SECRET
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/RefundConfirmRequest'
+                - type: object
+                  properties:
+                    status:
+                      type: string
+                      default: refunded
+      responses:
+        '200':
+          description: Payment status transitioned from refund_pending to refunded
+        '401':
+          description: Missing or invalid webhook signature
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Duplicate providerRefundId across orders
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '501':
+          description: Webhook secret not configured
           content:
             application/json:
               schema:

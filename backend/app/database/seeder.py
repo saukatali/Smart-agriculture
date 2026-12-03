@@ -97,14 +97,42 @@ def seed_database_if_empty() -> bool:
             (7, 1, 'Sun', 0.30, '₹950')
         """))
 
-        # 9. Orders
+        # 9. Orders & Order Items & Initial Tracking Events
+        db.execute(
+            text("""
+                INSERT IGNORE INTO `orders` (`id`, `orderNumber`, `customerId`, `farmerId`, `totalAmount`, `status`, `deliveryAddress`, `paymentMethod`, `paymentStatus`, `itemsJson`, `customerName`, `customerMobile`) VALUES
+                (1, 'ORD-2026-8801', 3, 1, 1200, 'pending', 'Flat 402, Shivalik Residency, Ahmedabad, Gujarat', 'COD', 'pending', :items1, 'Priya Sharma', '+91 98765 43212'),
+                (2, 'ORD-2026-8802', 3, 1, 2450, 'confirmed', 'Flat 402, Shivalik Residency, Ahmedabad, Gujarat', 'UPI', 'paid', :items2, 'Priya Sharma', '+91 98765 43212'),
+                (3, 'ORD-2026-8803', 3, 1, 850, 'pending', 'Bungalow 12, Satellite, Ahmedabad, Gujarat', 'COD', 'pending', :items3, 'Kavita Patel', '+91 98765 11223'),
+                (4, 'ORD-2026-8804', 3, 1, 3100, 'shipped', 'Drive-In Road, Ahmedabad, Gujarat', 'UPI', 'paid', :items4, 'Amit Verma', '+91 98765 99887'),
+                (5, 'ORD-2026-8805', 3, 1, 450, 'pending', 'Vastrapur, Ahmedabad, Gujarat', 'COD', 'pending', :items5, 'Meera Shah', '+91 98765 77665')
+            """),
+            {
+                "items1": '[{"productId":4,"productName":"Organic Tomatoes","quantity":10,"price":40,"total":400},{"productId":6,"productName":"Basmati Rice","quantity":8,"price":85,"total":680}]',
+                "items2": '[{"productId":1,"productName":"Premium Organic Wheat","quantity":1,"price":210,"total":210}]',
+                "items3": '[{"productId":3,"productName":"Hybrid Roma Tomatoes","quantity":2,"price":25,"total":50}]',
+                "items4": '[{"productId":1,"productName":"Premium Organic Wheat","quantity":2,"price":210,"total":420}]',
+                "items5": '[{"productId":4,"productName":"Organic Tomatoes","quantity":5,"price":40,"total":200}]',
+            },
+        )
+
         db.execute(text("""
-            INSERT IGNORE INTO `orders` (`id`, `orderNumber`, `customerId`, `farmerId`, `totalAmount`, `status`, `deliveryAddress`, `paymentMethod`, `paymentStatus`, `itemsJson`, `customerName`, `customerMobile`) VALUES
-            (1, 'ORD-2026-8801', 3, 1, 1200, 'pending', 'Flat 402, Shivalik Residency, Ahmedabad, Gujarat', 'COD', 'pending', '[{"productId":4,"productName":"Organic Tomatoes","quantity":10,"price":40,"total":400},{"productId":6,"productName":"Basmati Rice","quantity":8,"price":85,"total":680}]', 'Priya Sharma', '+91 98765 43212'),
-            (2, 'ORD-2026-8802', 3, 1, 2450, 'confirmed', 'Flat 402, Shivalik Residency, Ahmedabad, Gujarat', 'UPI', 'paid', '[{"productId":1,"productName":"Premium Organic Wheat","quantity":1,"price":210,"total":210}]', 'Priya Sharma', '+91 98765 43212'),
-            (3, 'ORD-2026-8803', 3, 1, 850, 'pending', 'Bungalow 12, Satellite, Ahmedabad, Gujarat', 'COD', 'pending', '[{"productId":3,"productName":"Hybrid Roma Tomatoes","quantity":2,"price":25,"total":50}]', 'Kavita Patel', '+91 98765 11223'),
-            (4, 'ORD-2026-8804', 3, 1, 3100, 'shipped', 'Drive-In Road, Ahmedabad, Gujarat', 'UPI', 'paid', '[{"productId":1,"productName":"Premium Organic Wheat","quantity":2,"price":210,"total":420}]', 'Amit Verma', '+91 98765 99887'),
-            (5, 'ORD-2026-8805', 3, 1, 450, 'pending', 'Vastrapur, Ahmedabad, Gujarat', 'COD', 'pending', '[{"productId":4,"productName":"Organic Tomatoes","quantity":5,"price":40,"total":200}]', 'Meera Shah', '+91 98765 77665')
+            INSERT IGNORE INTO `order_items` (`id`, `orderId`, `productId`, `productName`, `quantity`, `unitPrice`, `subtotal`) VALUES
+            (1, 1, 4, 'Organic Tomatoes', 10, 40, 400),
+            (2, 1, 6, 'Basmati Rice', 8, 85, 680),
+            (3, 2, 1, 'Premium Organic Wheat', 1, 210, 210),
+            (4, 3, 3, 'Hybrid Roma Tomatoes', 2, 25, 50),
+            (5, 4, 1, 'Premium Organic Wheat', 2, 210, 420),
+            (6, 5, 4, 'Organic Tomatoes', 5, 40, 200)
+        """))
+
+        db.execute(text("""
+            INSERT IGNORE INTO `order_status_events` (`id`, `orderId`, `status`, `actorUserId`, `actorRole`, `note`) VALUES
+            (1, 1, 'pending', 3, 'customer', 'Order placed by customer'),
+            (2, 2, 'pending', 3, 'customer', 'Order placed by customer'),
+            (3, 3, 'pending', 3, 'customer', 'Order placed by customer'),
+            (4, 4, 'pending', 3, 'customer', 'Order placed by customer'),
+            (5, 5, 'pending', 3, 'customer', 'Order placed by customer')
         """))
 
         # 10. Compliance

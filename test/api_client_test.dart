@@ -115,5 +115,30 @@ void main() {
       final api = ApiService();
       expect(api, isNotNull);
     });
+
+    test('Order tracking, cancellation, and refund endpoints match contract paths', () {
+      expect(ApiEndpoints.customerOrders, '${ApiEndpoints.baseUrl}/customer/orders');
+      expect(ApiEndpoints.customerOrderById(15), '${ApiEndpoints.baseUrl}/customer/orders/15');
+      expect(
+        ApiEndpoints.customerOrderCancel(15),
+        '${ApiEndpoints.baseUrl}/customer/orders/15/cancel',
+      );
+      expect(
+        ApiEndpoints.adminOrderCancel(15),
+        '${ApiEndpoints.baseUrl}/admin/orders/15/cancel',
+      );
+      expect(
+        ApiEndpoints.paymentRefundConfirm,
+        '${ApiEndpoints.baseUrl}/payments/refund/confirm',
+      );
+
+      final api = ApiService();
+      expect(api.getCustomerOrders, isA<Function>());
+      expect(api.getCustomerOrderById, isA<Function>());
+      expect(api.cancelCustomerOrder, isA<Function>());
+      expect(api.cancelAdminOrder, isA<Function>());
+      expect(api.confirmOrderRefund, isA<Function>());
+      expect(api.getAllOrders, isA<Function>());
+    });
   });
 }

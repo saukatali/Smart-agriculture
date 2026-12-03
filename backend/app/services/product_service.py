@@ -130,10 +130,21 @@ class ProductService:
         return ProductService.get_product_by_id(db, new_prod.id)
 
     @staticmethod
-    def update_product(db: Session, product_id: int, data: ProductUpdate) -> dict:
+    def update_product(
+        db: Session,
+        product_id: int,
+        data: ProductUpdate,
+        actor_id: Optional[int] = None,
+        actor_role: str = "farmer",
+    ) -> dict:
         prod = db.query(Product).filter(Product.id == product_id).first()
         if not prod:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+        if (actor_role or "").lower() != "admin" and prod.farmerId != actor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You can only update your own product listings.",
+            )
 
         for key, val in data.model_dump(exclude_unset=True).items():
             setattr(prod, key, val)
@@ -143,10 +154,20 @@ class ProductService:
         return ProductService.get_product_by_id(db, prod.id)
 
     @staticmethod
-    def delete_product(db: Session, product_id: int) -> bool:
+    def delete_product(
+        db: Session,
+        product_id: int,
+        actor_id: Optional[int] = None,
+        actor_role: str = "farmer",
+    ) -> bool:
         prod = db.query(Product).filter(Product.id == product_id).first()
         if not prod:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+        if (actor_role or "").lower() != "admin" and prod.farmerId != actor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You can only delete your own product listings.",
+            )
         db.delete(prod)
         db.commit()
         return True

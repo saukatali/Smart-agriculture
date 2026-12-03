@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'customer_order_detail_screen.dart';
+import 'customer_orders_screen.dart';
 import '../theme/app_colors.dart';
 import '../models/models.dart';
 import '../widgets/agrismart_app_bar.dart';
@@ -24,7 +26,7 @@ class CustomerHomeScreen extends StatefulWidget {
 
 class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   final TextEditingController _searchController = TextEditingController();
-  int _cartCount = 2;
+  int _cartCount = 0;
   String? _selectedCategorySlug;
 
   List<CatalogProduct> _displayedProducts = [
@@ -311,6 +313,28 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                 onOrderPlaced: () {
                   _loadMarketplace();
                   _updateCartCount();
+                },
+                onTrackOrder: (orderId) {
+                  if (!mounted) return;
+                  if (orderId != null) {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) =>
+                            CustomerOrderDetailScreen(orderId: orderId),
+                      ),
+                    );
+                  } else if (AuthService().currentRole == AppRole.customer &&
+                      widget.onNavTap != null) {
+                    widget.onNavTap!(2);
+                  } else {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const CustomerOrdersScreen(),
+                      ),
+                    );
+                  }
                 },
               ),
               icon: Stack(

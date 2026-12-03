@@ -33,6 +33,9 @@ User (customer) 1 ──── * Order * ──── 1 User (farmer, nullable)
 | `cancellationReason` | `Text` | Nullable | **NEW**: Mandatory when admin cancels (`pending`/`confirmed`/`processing`, stripped length >= 3); optional for customer/farmer |
 | `customerName` | `String(255)` | Nullable | Existing |
 | `customerMobile` | `String(50)` | Nullable | Existing |
+| `refundActorUserId` | `Integer` | Nullable | Admin user ID who logged manual refund reference |
+| `refundNote` | `Text` | Nullable | Audit/settlement note |
+| `refundConfirmedAt` | `DateTime` | Nullable | Timestamp when verified refund webhook settled `'refunded'` |
 | `createdAt` | `DateTime` | Server default `CURRENT_TIMESTAMP`, not null | Existing |
 | `updatedAt` | `DateTime` | Server default + onupdate `CURRENT_TIMESTAMP`, not null | Existing |
 
@@ -53,6 +56,9 @@ User (customer) 1 ──── * Order * ──── 1 User (farmer, nullable)
 | `quantity` | `Float` | Not null, default `1.0` | Existing |
 | `unitPrice` | `Float` | Not null, default `0.0` | Existing unit price at purchase time (`schema.sql` aligned to `unitPrice`) |
 | `subtotal` | `Float` | Not null, default `0.0` | Existing (`quantity * unitPrice`; `schema.sql` aligned to `subtotal`) |
+| `refundActorUserId` | `Integer` | Nullable | Admin user ID who logged manual refund reference |
+| `refundNote` | `Text` | Nullable | Audit/settlement note |
+| `refundConfirmedAt` | `DateTime` | Nullable | Timestamp when verified refund webhook settled `'refunded'` |
 | `createdAt` | `DateTime` | Server default `CURRENT_TIMESTAMP`, not null | Existing |
 | `updatedAt` | `DateTime` | Server default + onupdate `CURRENT_TIMESTAMP`, not null | Existing |
 
@@ -80,13 +86,17 @@ User (customer) 1 ──── * Order * ──── 1 User (farmer, nullable)
 |---|---|---|---|
 | `id` | `Integer` | PK, auto-increment | Existing |
 | `orderId` | `Integer` | Not null, indexed | Existing |
-| `paymentId` | `String(255)` | Nullable | Provider transaction / refund confirmation ID (stripped length >= 3 when confirming refund) |
+| `paymentId` | `String(255)` | Unique, nullable, indexed | Provider capture payment transaction ID (`pay_...`) set only on verified capture |
+| `refundId` | `String(255)` | Unique, nullable, indexed | Provider refund reference ID (`rfnd_...`), preserved separately from `paymentId` |
 | `amount` | `Float` | Not null | Existing |
 | `currency` | `String(10)` | Default `'INR'` | Existing |
 | `status` | `String(50)` | Not null, default `'pending'` | Extended values: `pending`, `completed`/`paid`, `refund_pending`, `refunded`, `failed` |
 | `method` | `String(50)` | Default `'COD'` | Existing |
 | `razorpayOrderId` | `String(255)` | Nullable | Existing |
 | `signature` | `String(255)` | Nullable | Existing |
+| `refundActorUserId` | `Integer` | Nullable | Admin user ID who logged manual refund reference |
+| `refundNote` | `Text` | Nullable | Audit/settlement note |
+| `refundConfirmedAt` | `DateTime` | Nullable | Timestamp when verified refund webhook settled `'refunded'` |
 | `createdAt` | `DateTime` | Server default `CURRENT_TIMESTAMP`, not null | Existing |
 | `updatedAt` | `DateTime` | Server default + onupdate `CURRENT_TIMESTAMP`, not null | Existing |
 
@@ -124,16 +134,18 @@ All status transitions—whether called via `PUT /api/farmer/orders/{id}/status`
 
 ### 3.2 Independent Payment / Refund State Machine
 
-Because `OrderService.create_order` sets `Order.paymentStatus = 'paid'` on UPI checkout without always inserting a row in `payments` (unless `/api/payments/record` is called separately), refund helpers synchronize `Order.paymentStatus` as the primary guard and update or upsert `Payment` cleanly:
+All orders—both `COD` and `UPI`—start at checkout with `Order.paymentStatus = 'pending'`. Client endpoints (including `POST /api/payments/record`) cannot mark an order `'paid'`. Only a cryptographically signed provider capture webhook (`POST /api/payments/webhook/capture` with validated amount, currency, status, uniqueness, and HMAC-SHA256 `X-Provider-Signature`) transitions `Order.paymentStatus` to `'paid'`, and only a verified refund webhook (`POST /api/payments/webhook/refund`) transitions `'refund_pending' -> 'refunded'`:
 
 | Trigger | Prior `Order.paymentStatus` | Resulting `Order.paymentStatus` | `Payment` Table Synchronization |
 |---|---|---|---|
-| Checkout (`UPI` / online) | — | `paid` | Existing behavior (`Payment` created only if `/api/payments/record` called) |
-| Checkout (`COD`) | — | `pending` | Existing behavior (not collected yet) |
-| Order `cancelled` or `rejected` | `paid` | `refund_pending` | Updates any existing `Payment` row (`status` in `'paid'`/`'completed'`) to `'refund_pending'`; never sets `'refunded'` |
-| Order `cancelled` or `rejected` | `pending` (e.g., `COD`) | `pending` | No refund required; stays uncollected (`refund_pending` never set) |
-| Provider refund confirmation | `refund_pending` | `refunded` | Requires stripped `providerRefundId` (`>= 3` chars); updates existing `Payment` row or inserts a `'refunded'` `Payment` record with `paymentId = providerRefundId` |
-| Provider refund confirmation | Any status != `refund_pending` | *(Rejected)* | Invalid refund confirmation request (`400 Bad Request`) |
+| Checkout (`COD` or `UPI`) | — | `pending` | Both payment methods start uncaptured (`pending`) |
+| `POST /api/payments/record` (client intent) | `pending` | `pending` | Upserts/records `'pending'` `Payment` intent (`409` if already paid/settled, `400` on amount mismatch) |
+| Verified capture webhook (`captured`/`paid`) | `pending` / `failed` | `paid` | Requires valid HMAC-SHA256 signature, exact `totalAmount` & `'INR'`, unique `providerPaymentId` (`409` on replay) |
+| Order `cancelled` or `rejected` | `paid` | `refund_pending` | Updates captured `Payment` rows to `'refund_pending'`; never sets `'refunded'` |
+| Order `cancelled` or `rejected` | `pending` (COD or uncaptured UPI) | `pending` | No refund required; stays unpaid (`refund_pending` never set) |
+| Manual admin `/api/payments/refund/confirm` | `refund_pending` | `refund_pending` | Enforces unique `refundId` (`409`) and logs `refundActorUserId`/`refundNote`, returning **`501`** without live gateway verification |
+| Verified refund webhook (`refunded`) | `refund_pending` | `refunded` | Requires valid HMAC-SHA256 `X-Provider-Signature` and unique `providerRefundId`; preserves original capture `paymentId` and sets `refundId` & `refundConfirmedAt` |
+| Capture/refund webhook when invalid state | Unexpected state | *(Rejected)* | Returns `400` (lifecycle/amount mismatch), `401` (invalid signature), `409` (duplicate), or `501` (unconfigured webhook secret) |
 
 ---
 

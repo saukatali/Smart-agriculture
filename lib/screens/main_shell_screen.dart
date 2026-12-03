@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'customer_orders_screen.dart';
 import 'package:flutter/services.dart';
 import '../models/models.dart';
 import '../services/auth_service.dart';
@@ -15,6 +16,7 @@ enum AppView {
   onboarding,
   farmerDashboard,
   customerHome,
+  customerOrders,
   aiInsights,
   adminControlCenter,
 }
@@ -151,9 +153,13 @@ class _MainShellScreenState extends State<MainShellScreen> {
           _currentView = AppView.customerHome;
           break;
         case 2:
-          _currentView = _activeRole == AppRole.farmer
-              ? AppView.farmerDashboard
-              : AppView.customerHome;
+          if (_activeRole == AppRole.farmer) {
+            _currentView = AppView.farmerDashboard;
+          } else if (_activeRole == AppRole.customer) {
+            _currentView = AppView.customerOrders;
+          } else {
+            _currentView = AppView.customerHome;
+          }
           break;
         case 3:
           _currentView = AppView.aiInsights;
@@ -226,6 +232,12 @@ class _MainShellScreenState extends State<MainShellScreen> {
         break;
       case AppView.customerHome:
         activeScreen = CustomerHomeScreen(
+          onNavTap: _onBottomNavTap,
+          currentNavIndex: _navIndex,
+        );
+        break;
+      case AppView.customerOrders:
+        activeScreen = CustomerOrdersScreen(
           onNavTap: _onBottomNavTap,
           currentNavIndex: _navIndex,
         );

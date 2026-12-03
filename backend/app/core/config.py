@@ -62,6 +62,10 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("JWT_SECRET", "SECRET_KEY"),
     )
+    PAYMENT_GATEWAY_WEBHOOK_SECRET: str = Field(
+        default="",
+        validation_alias=AliasChoices("PAYMENT_GATEWAY_WEBHOOK_SECRET", "RAZORPAY_WEBHOOK_SECRET"),
+    )
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 43200  # 30 days
 

@@ -26,9 +26,30 @@ class OrderService {
     );
   }
 
-  /// Customer past orders
-  Future<ApiResponse> getCustomerOrders() async {
-    return await ApiClient.get(ApiEndpoints.customerOrders);
+  /// Customer past orders with optional status filter ('all', 'active', 'delivered', 'cancelled_rejected')
+  Future<ApiResponse> getCustomerOrders({String? statusFilter}) async {
+    final queryParams = <String, dynamic>{};
+    if (statusFilter != null && statusFilter.isNotEmpty && statusFilter != 'all') {
+      queryParams['status'] = statusFilter;
+    }
+    return await ApiClient.get(
+      ApiEndpoints.customerOrders,
+      queryParams: queryParams.isNotEmpty ? queryParams : null,
+    );
+  }
+
+  /// Customer single order detail with live status timeline
+  Future<ApiResponse> getCustomerOrderById(int orderId) async {
+    return await ApiClient.get(ApiEndpoints.customerOrderById(orderId));
+  }
+
+  /// Customer cancel a Pending order (reason optional)
+  Future<ApiResponse> cancelCustomerOrder(int orderId, {String? reason}) async {
+    final trimmed = reason?.trim();
+    return await ApiClient.post(
+      ApiEndpoints.customerOrderCancel(orderId),
+      body: (trimmed != null && trimmed.isNotEmpty) ? {'reason': trimmed} : null,
+    );
   }
 
   /// Farmer incoming orders
@@ -37,10 +58,19 @@ class OrderService {
   }
 
   /// Update order status
-  Future<ApiResponse> updateOrderStatus(int orderId, String status) async {
+  Future<ApiResponse> updateOrderStatus(
+    int orderId,
+    String status, {
+    String? reason,
+  }) async {
+    final body = <String, dynamic>{'status': status};
+    final trimmed = reason?.trim();
+    if (trimmed != null && trimmed.isNotEmpty) {
+      body['reason'] = trimmed;
+    }
     return await ApiClient.put(
       ApiEndpoints.farmerOrderStatus(orderId),
-      body: {'status': status},
+      body: body,
     );
   }
 }

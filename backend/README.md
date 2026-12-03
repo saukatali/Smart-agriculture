@@ -90,7 +90,7 @@ python test_api.py
 - `PUT /api/farmer/products/{id}` - Update product details
 - `DELETE /api/farmer/products/{id}` - Remove listing
 - `GET /api/farmer/orders` - Orders awaiting farmer action
-- `PUT /api/farmer/orders/{id}/status` - Update order status (pending -> confirmed -> shipped -> delivered)
+- `PUT /api/farmer/orders/{id}/status` - Farmer-only order status updates (`pending -> confirmed -> processing -> shipped -> delivered`, or `rejected`/`cancelled` on `pending`)
 
 ### Customer Marketplace & Cart (`/api/customer`)
 - `GET /api/customer/categories` - Produce categories (Vegetables, Fruits, Grains, Spices)
@@ -102,7 +102,7 @@ python test_api.py
 - `PUT /api/customer/cart/{id}` - Adjust quantity (+/-)
 - `DELETE /api/customer/cart/{id}` - Remove item
 - `POST /api/customer/checkout` - Create real order in MySQL & clear cart
-- `GET /api/customer/orders` - Customer's past orders
+- `GET /api/customer/orders` - Customer's past and active orders (optional `?status=all|active|delivered|cancelled_rejected`)
 
 ### AI Advisory & Insights (`/api/insights`)
 - `GET /api/insights/predictions?window=7+Days` - Demand predictions by forecast window (7/30/90 days)
@@ -133,3 +133,29 @@ adb reverse tcp:8000 tcp:8000
 This maps `http://127.0.0.1:8000` on your phone directly to the FastAPI server running on your PC.
 
 For the Android emulator, `http://10.0.2.2:8000/api` is automatically used by `ApiEndpoints`.
+
+
+## Customer Order Tracking, Cancellation & Refund APIs
+
+- **Customer Order History & Live Timeline**:
+  - `GET /api/customer/orders` (optional `?status=all|active|delivered|cancelled_rejected`): Returns enriched customer orders with item breakdown, payment/refund status, and fulfillment timeline.
+  - `GET /api/customer/orders/{id}`: Returns full order detail (`CustomerOrder`) and audit-backed timeline (`order_status_events` with legacy timestamp fallback), enforcing customer ownership (`403`).
+- **Role-Scoped Fulfillment & Cancellations**:
+  - 5-stage sequential fulfillment: `pending -> confirmed -> processing -> shipped -> delivered` (`PUT /api/farmer/orders/{id}/status`, restricted to the explicitly assigned farmer with non-null `farmerId`).
+  - `pending -> rejected` for farmer rejection (excluded from farmer revenue metrics alongside `cancelled`).
+  - `POST /api/customer/orders/{id}/cancel`: Customer can cancel owned `pending` orders only (request body optional); blocked once `confirmed` or later (`400`).
+  - `POST /api/admin/orders/{id}/cancel`: Admin cancellation for `pending`, `confirmed`, or `processing` orders requiring a non-whitespace `reason` (`>= 3` chars). Admins cannot advance/reject orders or cancel through `/api/farmer/orders/{id}/status` or `/api/orders/{id}/status` (`403`).
+- **UPI Payment Capture & Refund Settlement Safety**:
+  - Both `COD` and `UPI` orders start with `paymentStatus='pending'` at checkout. Client endpoints (`POST /api/payments/record`) log only `'pending'` payment intents and **cannot** mark an order `'paid'`.
+  - `POST /api/payments/webhook/capture`: Transitions `Order.paymentStatus` to `'paid'` ONLY when `PAYMENT_GATEWAY_WEBHOOK_SECRET` is configured, `X-Provider-Signature` HMAC-SHA256 matches, amount (`INR`) matches `Order.totalAmount`, order is non-terminal, and `providerPaymentId` is unique (rejecting replays/duplicates with `409`).
+  - Cancelling or rejecting a **captured (`paid`)** order moves `paymentStatus` to `'refund_pending'`; cancelling an uncaptured `UPI` (`pending`) or `COD` order keeps `'pending'` (no refund required).
+  - `POST /api/payments/refund/confirm`: Admin-only route enforcing `refundId` uniqueness (`409` on reuse) and audit fields (`refundActorUserId`, `refundNote`), returning `501` while keeping `paymentStatus='refund_pending'` until gateway/webhook confirmation.
+  - `POST /api/payments/webhook/refund`: Verifies `X-Provider-Signature` HMAC-SHA256 against `PAYMENT_GATEWAY_WEBHOOK_SECRET` before marking `refund_pending -> refunded` and preserving original capture `paymentId`.
+- **Remaining Requirements for Live Production Payments**:
+  1. Provision real payment-provider credentials (`PAYMENT_GATEWAY_WEBHOOK_SECRET`, Razorpay/UPI merchant keys) via environment secrets.
+  2. Add server-side payment order/intent creation (`razorpayOrderId`) returning provider checkout options to Flutter.
+  3. Integrate Flutter gateway SDK / UPI intent flow in `CustomerCartSheet` so customers complete gateway checkout before `/api/payments/webhook/capture` marks the order `'paid'`.
+  4. Connect `/api/payments/refund/confirm` (or an async refund worker) to the live provider Refund API and keep webhook reconciliation enabled.
+- **Schema, Migrations & Isolated Test Database**:
+  - Startup migration helper `ensure_order_tracking_columns(engine)` safely checks `information_schema` scoped to `DATABASE()` for `orders.cancellationReason`, `orders.itemsJson`, `ENUM` values (`processing`, `rejected`, `refund_pending`), `order_items` (`unitPrice`/`subtotal` backfilling legacy `price`/`total`), and `payments` (`refundId`, `refundActorUserId`, `refundNote`, `refundConfirmedAt`).
+  - `backend/test_api.py` enforces an isolated test database (`agrismart_test`) and refuses to run against `agrisokat` or remote/production databases.

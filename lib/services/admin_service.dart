@@ -39,6 +39,31 @@ class AdminService {
     return await ApiClient.get(ApiEndpoints.adminOrders);
   }
 
+  /// Admin-only cancellation for Pending, Confirmed, or Processing orders with mandatory reason
+  Future<ApiResponse> cancelOrder(int orderId, String reason) async {
+    return await ApiClient.post(
+      ApiEndpoints.adminOrderCancel(orderId),
+      body: {'reason': reason.trim()},
+    );
+  }
+
+  /// Admin-only payment provider refund settlement confirmation
+  Future<ApiResponse> confirmOrderRefund(
+    int orderId,
+    String providerRefundId, {
+    String? note,
+  }) async {
+    final trimmedNote = note?.trim();
+    return await ApiClient.post(
+      ApiEndpoints.paymentRefundConfirm,
+      body: {
+        'orderId': orderId,
+        'providerRefundId': providerRefundId.trim(),
+        if (trimmedNote != null && trimmedNote.isNotEmpty) 'note': trimmedNote,
+      },
+    );
+  }
+
   /// Broadcast urgent weather advisory or platform alert to all users
   Future<ApiResponse> broadcastAlert(String title, String message, {String targetRole = 'all'}) async {
     return await ApiClient.post(

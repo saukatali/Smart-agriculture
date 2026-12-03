@@ -38,4 +38,11 @@ def update_status(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return OrderService.update_order_status(db, id, data.status)
+    return OrderService.update_order_status(
+        db,
+        order_id=id,
+        new_status=data.status,
+        actor_user=current_user,
+        reason=data.reason,
+        allow_admin_cancel=False,
+    )

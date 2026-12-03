@@ -126,12 +126,17 @@ d:\agre_smart_fast\
     │   ├── custom_bar_chart.dart          # Bar chart for Weekly Sales & Revenue
     │   ├── trend_line_chart.dart          # Dual-line chart for AI forecast
     │   ├── map_preview_widget.dart        # Ag-Hub #4 map painter
+    │   ├── order_status_badge.dart        # Order & payment status badges/formatters
+    │   ├── order_timeline_widget.dart     # Vertical 5-stage order tracking timeline
+    │   ├── farmer_orders_sheet.dart       # Farmer & Admin order management modal sheet
     │   └── crop_visual_widget.dart        # Crisp crop visual renderer
     └── screens\
         ├── main_shell_screen.dart         # Shell coordinating bottom nav & screen previews
         ├── onboarding_screen.dart         # Screen 1: Role Selection
         ├── farmer_dashboard_screen.dart   # Screen 2: Farmer Dashboard
         ├── customer_home_screen.dart      # Screen 3: Customer Home
+        ├── customer_orders_screen.dart    # Customer Order History & Filters
+        ├── customer_order_detail_screen.dart # Live 15s Tracking & Cancellation
         ├── ai_insights_screen.dart        # Screen 4: AI Insights & Advisory
         └── admin_control_center_screen.dart # Screen 5: Admin Control Center
 ```
@@ -145,3 +150,22 @@ cd d:\agre_smart_fast
 flutter pub get
 flutter run
 ```
+
+
+## Customer Order History & Live Tracking
+
+- **Customer Navigation & Order History**:
+  - Customers (`AppRole.customer`) access `CustomerOrdersScreen` directly from the `Orders` bottom navigation tab (`index == 2`) or via **Track Order** in `CustomerCartSheet` immediately after checkout.
+  - Both `COD` and `UPI` orders start in `paymentStatus = 'pending'` at checkout; `UPI` only becomes `'paid'` after verified server-side payment-provider webhook capture (`POST /api/payments/webhook/capture`).
+  - Supports status filters (`All`, `Active`, `Delivered`, `Cancelled / Rejected`), pull-to-refresh, item summaries, and payment/refund badges (`UPI Pending`, `Paid`, `Refund Pending`, `Refunded`, `No Refund Needed (Unpaid)`, `No Refund Needed (COD)`).
+- **Live Order Tracking (`CustomerOrderDetailScreen`)**:
+  - Displays the 5-stage vertical fulfillment timeline (`OrderTimelineWidget`) and item/delivery/payment breakdown.
+  - Polls `GET /api/customer/orders/{id}` every 15 seconds while the order is active, pausing immediately when the app is backgrounded or covered by dialogs/routes, and stopping permanently when `delivered`, `cancelled`, or `rejected`.
+  - Customers can cancel `Pending` orders with a confirmation dialog; cancellation is hidden once `Confirmed` or later.
+- **Role-Aware Order Management (`FarmerOrdersSheet`)**:
+  - **Farmers** load `/api/farmer/orders` and manage `Reject -> rejected` and `Confirm -> Start Processing -> Mark Shipped -> Mark Delivered`.
+  - **Admins** load `/api/admin/orders` and can cancel `Pending`/`Confirmed`/`Processing` orders with a mandatory reason or log provider refund references (orders remain `Refund Pending` until verified payment-gateway webhook confirmation).
+- **Verification Commands**:
+  - Backend integration suite (isolated `agrismart_test` DB only): `backend\.venv\Scripts\python backend\test_api.py`
+  - Flutter static analysis: `flutter analyze --no-pub`
+  - Flutter offline widget & unit tests: `flutter test --no-pub`

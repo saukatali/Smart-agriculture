@@ -1,18 +1,56 @@
 import 'package:flutter/material.dart';
+import '../models/models.dart';
 import '../services/api_service.dart';
 import '../theme/app_colors.dart';
+import 'order_status_badge.dart';
+
+typedef SheetOrdersFetcher = Future<ApiResponse> Function();
+typedef SheetOrderStatusUpdater = Future<ApiResponse> Function(
+  int orderId,
+  String status, {
+  String? reason,
+});
+typedef SheetAdminCancelAction = Future<ApiResponse> Function(
+  int orderId,
+  String reason,
+);
+typedef SheetRefundConfirmAction = Future<ApiResponse> Function(
+  int orderId,
+  String providerRefundId, {
+  String? note,
+});
 
 class FarmerOrdersSheet extends StatefulWidget {
   final VoidCallback? onOrdersUpdated;
+  final bool? isAdmin;
+  final SheetOrdersFetcher? ordersFetcher;
+  final SheetOrderStatusUpdater? statusUpdater;
+  final SheetAdminCancelAction? adminCancelAction;
+  final SheetRefundConfirmAction? refundConfirmAction;
 
-  const FarmerOrdersSheet({super.key, this.onOrdersUpdated});
+  const FarmerOrdersSheet({
+    super.key,
+    this.onOrdersUpdated,
+    this.isAdmin,
+    this.ordersFetcher,
+    this.statusUpdater,
+    this.adminCancelAction,
+    this.refundConfirmAction,
+  });
 
-  static void show(BuildContext context, {VoidCallback? onOrdersUpdated}) {
+  static void show(
+    BuildContext context, {
+    VoidCallback? onOrdersUpdated,
+    bool? isAdmin,
+  }) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (context) => FarmerOrdersSheet(onOrdersUpdated: onOrdersUpdated),
+      builder: (context) => FarmerOrdersSheet(
+        onOrdersUpdated: onOrdersUpdated,
+        isAdmin: isAdmin,
+      ),
     );
   }
 
@@ -23,6 +61,9 @@ class FarmerOrdersSheet extends StatefulWidget {
 class _FarmerOrdersSheetState extends State<FarmerOrdersSheet> {
   bool _isLoading = true;
   List<dynamic> _orders = [];
+  String? _errorMessage;
+  String? _feedbackMessage;
+  bool _feedbackIsError = false;
 
   @override
   void initState() {
@@ -30,108 +71,358 @@ class _FarmerOrdersSheetState extends State<FarmerOrdersSheet> {
     _loadOrders();
   }
 
-  Future<void> _loadOrders() async {
-    setState(() => _isLoading = true);
-    try {
-      final res = await ApiService().getFarmerOrders();
-      if (res.success && res.data is Map && res.data['orders'] != null) {
-        setState(() {
-          _orders = res.data['orders'] as List<dynamic>;
-          _isLoading = false;
-        });
-        return;
-      }
-    } catch (_) {}
+  bool get _isAdminView =>
+      widget.isAdmin ?? (AuthService().currentRole == AppRole.admin);
 
-    // Fallback if offline
+  int? _parseOrderId(dynamic raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    return int.tryParse(raw?.toString() ?? '');
+  }
+
+  void _setFeedback(String message, {bool isError = false}) {
     setState(() {
-      _orders = [
-        {
-          'id': 1,
-          'orderNumber': 'ORD-2026-8801',
-          'customerName': 'Priya Sharma',
-          'totalAmount': 1200,
-          'status': 'pending',
-          'deliveryAddress': 'Flat 402, Shivalik Residency, Ahmedabad',
-          'paymentMethod': 'COD',
-        },
-        {
-          'id': 2,
-          'orderNumber': 'ORD-2026-8802',
-          'customerName': 'Priya Sharma',
-          'totalAmount': 2450,
-          'status': 'confirmed',
-          'deliveryAddress': 'Flat 402, Shivalik Residency, Ahmedabad',
-          'paymentMethod': 'UPI',
-        },
-        {
-          'id': 3,
-          'orderNumber': 'ORD-2026-8803',
-          'customerName': 'Kavita Patel',
-          'totalAmount': 850,
-          'status': 'pending',
-          'deliveryAddress': 'Bungalow 12, Satellite, Ahmedabad',
-          'paymentMethod': 'COD',
-        },
-      ];
-      _isLoading = false;
+      _feedbackMessage = message;
+      _feedbackIsError = isError;
     });
   }
 
-  Future<void> _updateStatus(int orderId, String newStatus) async {
+  Future<void> _loadOrders() async {
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+    });
     try {
-      final res = await ApiService().updateOrderStatus(orderId, newStatus);
-      if (res.success) {
+      final res = widget.ordersFetcher != null
+          ? await widget.ordersFetcher!()
+          : (_isAdminView
+              ? await ApiService().getAllOrders()
+              : await ApiService().getFarmerOrders());
+      if (!mounted) return;
+      if (res.success && res.data is Map && res.data['orders'] is List) {
         setState(() {
-          final order = _orders.firstWhere((o) => o['id'] == orderId, orElse: () => null);
-          if (order != null) order['status'] = newStatus;
+          _orders = List<dynamic>.from(res.data['orders'] as List<dynamic>);
+          _isLoading = false;
+          _errorMessage = null;
         });
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Order status updated to ${newStatus.toUpperCase()}!'),
-              backgroundColor: AppColors.primary,
-              behavior: SnackBarBehavior.floating,
-              duration: const Duration(seconds: 2),
-            ),
-          );
+        return;
+      }
+
+      final errText = res.message.isNotEmpty
+          ? res.message
+          : 'Unable to load orders right now.';
+      setState(() {
+        _isLoading = false;
+        _errorMessage = errText;
+        if (_orders.isNotEmpty) {
+          _feedbackMessage = errText;
+          _feedbackIsError = true;
         }
+      });
+    } catch (_) {
+      if (!mounted) return;
+      const errText = 'Network error while loading orders. Please try again.';
+      setState(() {
+        _isLoading = false;
+        _errorMessage = errText;
+        if (_orders.isNotEmpty) {
+          _feedbackMessage = errText;
+          _feedbackIsError = true;
+        }
+      });
+    }
+  }
+
+  Future<void> _updateStatus(
+    int orderId,
+    String newStatus, {
+    String? reason,
+  }) async {
+    try {
+      final updater = widget.statusUpdater ?? ApiService().updateOrderStatus;
+      final res = await updater(orderId, newStatus, reason: reason);
+      if (!mounted) return;
+      if (res.success) {
+        final updatedOrder = (res.data is Map && res.data['order'] is Map)
+            ? Map<String, dynamic>.from(res.data['order'] as Map)
+            : null;
+        setState(() {
+          final idx = _orders.indexWhere((o) => _parseOrderId(o['id']) == orderId);
+          if (idx >= 0) {
+            final current = Map<String, dynamic>.from(_orders[idx] as Map);
+            current['status'] = updatedOrder?['status'] ?? newStatus;
+            if (updatedOrder != null) {
+              if (updatedOrder.containsKey('paymentStatus')) {
+                current['paymentStatus'] = updatedOrder['paymentStatus'];
+              }
+              if (updatedOrder.containsKey('cancellationReason')) {
+                current['cancellationReason'] =
+                    updatedOrder['cancellationReason'];
+              }
+            } else if (reason != null && reason.trim().isNotEmpty) {
+              current['cancellationReason'] = reason.trim();
+            }
+            _orders[idx] = current;
+          }
+          _feedbackMessage = res.message.isNotEmpty
+              ? res.message
+              : 'Order status updated to ${newStatus.toUpperCase()}!';
+          _feedbackIsError = false;
+        });
         widget.onOrdersUpdated?.call();
+      } else {
+        _setFeedback(
+          res.message.isNotEmpty
+              ? res.message
+              : 'Could not update order status.',
+          isError: true,
+        );
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed: $e'), backgroundColor: Colors.redAccent),
-        );
+        _setFeedback('Failed: $e', isError: true);
       }
     }
   }
 
-  Color _getStatusBg(String status) {
-    switch (status.toLowerCase()) {
-      case 'confirmed':
-        return AppColors.primarySurface;
-      case 'shipped':
-        return const Color(0xFFEFF6FF);
-      case 'delivered':
-        return AppColors.successLight;
-      default:
-        return AppColors.badgeAmberBg;
+  Future<void> _promptAdminCancel(int orderId, String orderNumber) async {
+    String reasonText = '';
+    String? validationError;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          title: const Text(
+            'Admin Cancel Order',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Provide a mandatory reason to cancel $orderNumber.',
+                style: const TextStyle(fontSize: 13, color: Color(0xFF475569)),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                maxLines: 2,
+                decoration: InputDecoration(
+                  labelText: 'Cancellation reason *',
+                  hintText: 'Farmer reported flood damage...',
+                  errorText: validationError,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onChanged: (value) {
+                  reasonText = value;
+                  if (validationError != null) {
+                    setDialogState(() => validationError = null);
+                  }
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Dismiss'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                if (reasonText.trim().length < 3) {
+                  setDialogState(
+                    () => validationError =
+                        'Enter at least 3 non-whitespace characters.',
+                  );
+                  return;
+                }
+                Navigator.pop(ctx, true);
+              },
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFDC2626),
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('Confirm Cancel'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+    try {
+      final cancelFn = widget.adminCancelAction ?? ApiService().cancelAdminOrder;
+      final res = await cancelFn(orderId, reasonText.trim());
+      if (!mounted) return;
+      if (res.success) {
+        final updatedOrder = (res.data is Map && res.data['order'] is Map)
+            ? Map<String, dynamic>.from(res.data['order'] as Map)
+            : null;
+        setState(() {
+          final idx = _orders.indexWhere((o) => _parseOrderId(o['id']) == orderId);
+          if (idx >= 0) {
+            final current = Map<String, dynamic>.from(_orders[idx] as Map);
+            current['status'] = updatedOrder?['status'] ?? 'cancelled';
+            current['paymentStatus'] =
+                updatedOrder?['paymentStatus'] ?? current['paymentStatus'];
+            current['cancellationReason'] =
+                updatedOrder?['cancellationReason'] ?? reasonText.trim();
+            _orders[idx] = current;
+          }
+          _feedbackMessage = res.message.isNotEmpty
+              ? res.message
+              : 'Order cancelled by Admin.';
+          _feedbackIsError = false;
+        });
+        widget.onOrdersUpdated?.call();
+      } else {
+        _setFeedback(
+          res.message.isNotEmpty
+              ? res.message
+              : 'Failed to cancel order.',
+          isError: true,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        _setFeedback('Failed: $e', isError: true);
+      }
     }
   }
 
-  Color _getStatusTextColor(String status) {
-    switch (status.toLowerCase()) {
-      case 'confirmed':
-        return AppColors.primary;
-      case 'shipped':
-        return const Color(0xFF2563EB);
-      case 'delivered':
-        return AppColors.success;
-      default:
-        return AppColors.badgeAmberText;
+  Future<void> _promptConfirmRefund(int orderId, String orderNumber) async {
+    String refundIdText = '';
+    String noteText = '';
+    String? validationError;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          title: const Text(
+            'Log UPI Refund Reference',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Record a payment provider refund reference for $orderNumber. Orders remain Refund Pending until verified via live payment gateway or signed provider webhook.',
+                style: const TextStyle(fontSize: 12.5, color: Color(0xFF475569)),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                decoration: InputDecoration(
+                  labelText: 'Provider Refund ID *',
+                  hintText: 'rfnd_9876543210',
+                  errorText: validationError,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onChanged: (value) {
+                  refundIdText = value;
+                  if (validationError != null) {
+                    setDialogState(() => validationError = null);
+                  }
+                },
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                decoration: InputDecoration(
+                  labelText: 'Settlement note (optional)',
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onChanged: (value) => noteText = value,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                if (refundIdText.trim().length < 3) {
+                  setDialogState(
+                    () => validationError =
+                        'Enter a valid provider refund ID (min 3 chars).',
+                  );
+                  return;
+                }
+                Navigator.pop(ctx, true);
+              },
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.primary,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('Mark Refunded'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+    try {
+      final confirmFn =
+          widget.refundConfirmAction ?? ApiService().confirmOrderRefund;
+      final res = await confirmFn(
+        orderId,
+        refundIdText.trim(),
+        note: noteText.trim().isNotEmpty ? noteText.trim() : null,
+      );
+      if (!mounted) return;
+      if (res.success &&
+          res.data is Map &&
+          (res.data['order']?['paymentStatus']?.toString().toLowerCase() ?? '') ==
+              'refunded') {
+        setState(() {
+          final idx = _orders.indexWhere((o) => _parseOrderId(o['id']) == orderId);
+          if (idx >= 0) {
+            final current = Map<String, dynamic>.from(_orders[idx] as Map);
+            current['paymentStatus'] = 'refunded';
+            _orders[idx] = current;
+          }
+          _feedbackMessage = res.message.isNotEmpty
+              ? res.message
+              : 'UPI refund confirmed.';
+          _feedbackIsError = false;
+        });
+        widget.onOrdersUpdated?.call();
+      } else {
+        _setFeedback(
+          res.message.isNotEmpty
+              ? res.message
+              : 'Refund remains Refund Pending awaiting verified provider webhook.',
+          isError: !res.success,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        _setFeedback('Failed: $e', isError: true);
+      }
     }
   }
+
+  Color _getStatusBg(String status) =>
+      resolveOrderStatusVisual(status).background;
+
+  Color _getStatusTextColor(String status) =>
+      resolveOrderStatusVisual(status).foreground;
 
   @override
   Widget build(BuildContext context) {
@@ -161,31 +452,128 @@ class _FarmerOrdersSheetState extends State<FarmerOrdersSheet> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Row(
-                  children: [
-                    Icon(Icons.receipt_long, color: AppColors.primary, size: 20),
-                    SizedBox(width: 8),
-                    Text(
-                      'Farmer Order Management',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.textPrimary,
+                Expanded(
+                  child: Row(
+                    children: [
+                      const Icon(Icons.receipt_long, color: AppColors.primary, size: 20),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _isAdminView
+                              ? 'All Platform Orders'
+                              : 'Farmer Order Management',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.textPrimary,
+                          ),
+                        ),
                       ),
+                    ],
+                  ),
+                ),
+                Row(
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.refresh, size: 20),
+                      onPressed: _isLoading ? null : _loadOrders,
+                      tooltip: 'Refresh orders',
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, size: 20),
+                      onPressed: () => Navigator.pop(context),
                     ),
                   ],
-                ),
-                IconButton(
-                  icon: const Icon(Icons.close, size: 20),
-                  onPressed: () => Navigator.pop(context),
                 ),
               ],
             ),
           ),
           const Divider(height: 1),
+          if (_feedbackMessage != null)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: _feedbackIsError
+                    ? AppColors.badgeAmberBg
+                    : AppColors.successLight,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    _feedbackIsError
+                        ? Icons.info_outline
+                        : Icons.check_circle_outline,
+                    size: 16,
+                    color: _feedbackIsError
+                        ? const Color(0xFFB45309)
+                        : AppColors.primary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _feedbackMessage!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: _feedbackIsError
+                            ? const Color(0xFFB45309)
+                            : const Color(0xFF15803D),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close, size: 15),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed: () => setState(() => _feedbackMessage = null),
+                  ),
+                ],
+              ),
+            ),
           if (_isLoading)
             const Expanded(
               child: Center(child: CircularProgressIndicator(color: AppColors.primary)),
+            )
+          else if (_orders.isEmpty && _errorMessage != null)
+            Expanded(
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.cloud_off_outlined,
+                        size: 44,
+                        color: Color(0xFF94A3B8),
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        _errorMessage!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          color: Color(0xFF475569),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      ElevatedButton(
+                        onPressed: _loadOrders,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.primary,
+                          foregroundColor: Colors.white,
+                        ),
+                        child: const Text('Retry'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             )
           else if (_orders.isEmpty)
             const Expanded(
@@ -202,7 +590,8 @@ class _FarmerOrdersSheetState extends State<FarmerOrdersSheet> {
                 itemBuilder: (context, index) {
                   final o = _orders[index];
                   final status = (o['status'] ?? 'pending').toString();
-                  final id = o['id'] as int;
+                  final id = _parseOrderId(o['id']);
+                  if (id == null) return const SizedBox.shrink();
 
                   return Container(
                     padding: const EdgeInsets.all(12),
@@ -224,14 +613,19 @@ class _FarmerOrdersSheetState extends State<FarmerOrdersSheet> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Text(
-                              o['orderNumber']?.toString() ?? 'ORD-0000',
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                                color: AppColors.textPrimary,
+                            Expanded(
+                              child: Text(
+                                o['orderNumber']?.toString() ?? 'ORD-0000',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.textPrimary,
+                                ),
                               ),
                             ),
+                            const SizedBox(width: 8),
                             Container(
                               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                               decoration: BoxDecoration(
@@ -254,11 +648,15 @@ class _FarmerOrdersSheetState extends State<FarmerOrdersSheet> {
                           children: [
                             const Icon(Icons.person_outline, size: 14, color: AppColors.textSecondary),
                             const SizedBox(width: 4),
-                            Text(
-                              o['customerName']?.toString() ?? 'Customer',
-                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+                            Expanded(
+                              child: Text(
+                                o['customerName']?.toString() ?? 'Customer',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+                              ),
                             ),
-                            const Spacer(),
+                            const SizedBox(width: 8),
                             Text(
                               '₹${o['totalAmount']}',
                               style: const TextStyle(
@@ -278,17 +676,103 @@ class _FarmerOrdersSheetState extends State<FarmerOrdersSheet> {
                             style: const TextStyle(fontSize: 10.5, color: AppColors.textSecondary),
                           ),
                         ],
+                        const SizedBox(height: 6),
+                        OrderPaymentBadge(
+                          paymentMethod: (o['paymentMethod'] ?? 'COD').toString(),
+                          paymentStatus: (o['paymentStatus'] ?? 'pending').toString(),
+                          orderStatus: status,
+                        ),
+                        if (o['cancellationReason'] != null &&
+                            o['cancellationReason'].toString().trim().isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            'Reason: ${o['cancellationReason'].toString().trim()}',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFFB45309),
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 10),
                         const Divider(height: 1),
                         const SizedBox(height: 8),
 
                         // Action Status Buttons
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.end,
+                        Wrap(
+                          alignment: WrapAlignment.end,
+                          spacing: 8,
+                          runSpacing: 6,
                           children: [
-                            if (status == 'pending') ...[
+                            if (_isAdminView) ...[
+                              if (status == 'pending' ||
+                                  status == 'confirmed' ||
+                                  status == 'processing')
+                                OutlinedButton(
+                                  onPressed: () => _promptAdminCancel(
+                                    id,
+                                    (o['orderNumber'] ?? '#$id').toString(),
+                                  ),
+                                  style: OutlinedButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 4,
+                                    ),
+                                    minimumSize: const Size(0, 28),
+                                    side: const BorderSide(color: Colors.redAccent),
+                                  ),
+                                  child: const Text(
+                                    'Cancel Order',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      color: Colors.redAccent,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              if ((o['paymentStatus']?.toString().toLowerCase() ??
+                                      '') ==
+                                  'refund_pending')
+                                ElevatedButton(
+                                  onPressed: () => _promptConfirmRefund(
+                                    id,
+                                    (o['orderNumber'] ?? '#$id').toString(),
+                                  ),
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: AppColors.primary,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 4,
+                                    ),
+                                    minimumSize: const Size(0, 28),
+                                  ),
+                                  child: const Text(
+                                    'Confirm Refund',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              if (status != 'pending' &&
+                                  status != 'confirmed' &&
+                                  status != 'processing' &&
+                                  (o['paymentStatus']
+                                              ?.toString()
+                                              .toLowerCase() ??
+                                          '') !=
+                                      'refund_pending')
+                                Text(
+                                  'Order ${resolveOrderStatusVisual(status).label.toLowerCase()}',
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: AppColors.textSecondary,
+                                    fontStyle: FontStyle.italic,
+                                  ),
+                                ),
+                            ] else if (status == 'pending') ...[
                               OutlinedButton(
-                                onPressed: () => _updateStatus(id, 'cancelled'),
+                                onPressed: () => _updateStatus(id, 'rejected'),
                                 style: OutlinedButton.styleFrom(
                                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                                   minimumSize: const Size(0, 28),
@@ -299,7 +783,6 @@ class _FarmerOrdersSheetState extends State<FarmerOrdersSheet> {
                                   style: TextStyle(fontSize: 10.5, color: Colors.redAccent),
                                 ),
                               ),
-                              const SizedBox(width: 8),
                               ElevatedButton(
                                 onPressed: () => _updateStatus(id, 'confirmed'),
                                 style: ElevatedButton.styleFrom(
@@ -313,6 +796,19 @@ class _FarmerOrdersSheetState extends State<FarmerOrdersSheet> {
                                 ),
                               ),
                             ] else if (status == 'confirmed') ...[
+                              ElevatedButton(
+                                onPressed: () => _updateStatus(id, 'processing'),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF7C3AED),
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                                  minimumSize: const Size(0, 28),
+                                ),
+                                child: const Text(
+                                  'Start Processing',
+                                  style: TextStyle(fontSize: 10.5, color: Colors.white, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                            ] else if (status == 'processing') ...[
                               ElevatedButton(
                                 onPressed: () => _updateStatus(id, 'shipped'),
                                 style: ElevatedButton.styleFrom(
@@ -339,9 +835,9 @@ class _FarmerOrdersSheetState extends State<FarmerOrdersSheet> {
                                 ),
                               ),
                             ] else ...[
-                              const Text(
-                                'Order completed',
-                                style: TextStyle(fontSize: 11, color: AppColors.textSecondary, fontStyle: FontStyle.italic),
+                              Text(
+                                'Order ${resolveOrderStatusVisual(status).label.toLowerCase()}',
+                                style: const TextStyle(fontSize: 11, color: AppColors.textSecondary, fontStyle: FontStyle.italic),
                               ),
                             ],
                           ],

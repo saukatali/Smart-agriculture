@@ -1,19 +1,33 @@
 import 'package:flutter/material.dart';
 import '../services/api_service.dart';
+import '../screens/customer_order_detail_screen.dart';
+import '../screens/customer_orders_screen.dart';
 import '../theme/app_colors.dart';
 import 'crop_visual_widget.dart';
 
 class CustomerCartSheet extends StatefulWidget {
   final VoidCallback? onOrderPlaced;
+  final ValueChanged<int?>? onTrackOrder;
 
-  const CustomerCartSheet({super.key, this.onOrderPlaced});
+  const CustomerCartSheet({
+    super.key,
+    this.onOrderPlaced,
+    this.onTrackOrder,
+  });
 
-  static void show(BuildContext context, {VoidCallback? onOrderPlaced}) {
+  static void show(
+    BuildContext context, {
+    VoidCallback? onOrderPlaced,
+    ValueChanged<int?>? onTrackOrder,
+  }) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (context) => CustomerCartSheet(onOrderPlaced: onOrderPlaced),
+      builder: (context) => CustomerCartSheet(
+        onOrderPlaced: onOrderPlaced,
+        onTrackOrder: onTrackOrder,
+      ),
     );
   }
 
@@ -31,9 +45,23 @@ class _CustomerCartSheetState extends State<CustomerCartSheet> {
     text: 'Flat 402, Shivalik Residency, Ahmedabad, Gujarat - 380015',
   );
 
+  String? _customerContactName;
+  String? _customerContactMobile;
+
   @override
   void initState() {
     super.initState();
+    final user = AuthService().currentUser;
+    if (user != null) {
+      final rawLocation = (user['location'] ?? '').toString().trim();
+      if (rawLocation.isNotEmpty) {
+        _addressController.text = rawLocation;
+      }
+      _customerContactName =
+          (user['full_name'] ?? user['name'])?.toString().trim();
+      _customerContactMobile =
+          (user['phone'] ?? user['mobile'])?.toString().trim();
+    }
     _loadCart();
   }
 
@@ -105,16 +133,24 @@ class _CustomerCartSheetState extends State<CustomerCartSheet> {
       final res = await ApiService().checkout(
         deliveryAddress: _addressController.text.trim(),
         paymentMethod: _paymentMethod,
-        customerName: 'Priya Sharma',
-        customerMobile: '+91 98765 43212',
+        customerName: (_customerContactName != null && _customerContactName!.isNotEmpty)
+            ? _customerContactName!
+            : 'Customer',
+        customerMobile: _customerContactMobile ?? '',
       );
 
       if (res.success) {
+        final dynamic rawId = res.data?['order']?['id'];
+        final int? placedOrderId =
+            rawId is int ? rawId : int.tryParse(rawId?.toString() ?? '');
         final orderNumber = res.data?['order']?['orderNumber'] ?? 'ORD-SUCCESS';
+        final serverPaymentStatus =
+            (res.data?['order']?['paymentStatus'] ?? 'pending').toString();
         if (mounted) {
+          final navigator = Navigator.of(context);
           Navigator.pop(context);
           showDialog(
-            context: context,
+            context: navigator.context,
             builder: (ctx) => AlertDialog(
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
               title: const Row(
@@ -136,13 +172,46 @@ class _CustomerCartSheetState extends State<CustomerCartSheet> {
                   ),
                   const SizedBox(height: 4),
                   Text('Delivery to: ${_addressController.text.trim()}', style: const TextStyle(fontSize: 11)),
+                  if (_paymentMethod.toUpperCase() != 'COD') ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      'Payment Status: ${serverPaymentStatus.toUpperCase()} (awaiting verified UPI gateway capture)',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFFB45309),
+                      ),
+                    ),
+                  ],
                 ],
               ),
               actions: [
-                ElevatedButton(
+                TextButton(
                   onPressed: () => Navigator.pop(ctx),
+                  child: const Text('OK'),
+                ),
+                ElevatedButton(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    if (widget.onTrackOrder != null) {
+                      widget.onTrackOrder!(placedOrderId);
+                    } else if (placedOrderId != null) {
+                      navigator.push(
+                        MaterialPageRoute(
+                          builder: (_) =>
+                              CustomerOrderDetailScreen(orderId: placedOrderId),
+                        ),
+                      );
+                    } else {
+                      navigator.push(
+                        MaterialPageRoute(
+                          builder: (_) => const CustomerOrdersScreen(),
+                        ),
+                      );
+                    }
+                  },
                   style: ElevatedButton.styleFrom(backgroundColor: AppColors.primary),
-                  child: const Text('OK', style: TextStyle(color: Colors.white)),
+                  child: const Text('Track Order', style: TextStyle(color: Colors.white)),
                 ),
               ],
             ),
