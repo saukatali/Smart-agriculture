@@ -20,6 +20,7 @@ class NotificationsSheet extends StatefulWidget {
 
 class _NotificationsSheetState extends State<NotificationsSheet> {
   bool _isLoading = true;
+  String? _errorMessage;
   List<dynamic> _notifications = [];
 
   @override
@@ -29,49 +30,39 @@ class _NotificationsSheetState extends State<NotificationsSheet> {
   }
 
   Future<void> _loadNotifications() async {
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+    });
     try {
       final res = await ApiService().getNotifications();
+      if (!mounted) return;
       if (res.success && res.data is Map && res.data['notifications'] != null) {
         setState(() {
           _notifications = res.data['notifications'] as List<dynamic>;
           _isLoading = false;
+          _errorMessage = null;
         });
         return;
       }
-    } catch (_) {}
-
-    // Fallback notifications if offline
-    setState(() {
-      _notifications = [
-        {
-          'id': 1,
-          'title': 'New Order Received!',
-          'message': 'You have 5 pending orders awaiting confirmation.',
-          'type': 'order',
-          'isRead': 0,
-        },
-        {
-          'id': 2,
-          'title': 'AI Price Alert',
-          'message': 'Wheat demand expected to rise 22% next week. Check AI insights.',
-          'type': 'alert',
-          'isRead': 0,
-        },
-        {
-          'id': 3,
-          'title': 'Discount Available',
-          'message': 'Claim 10% off on your next organic harvest order!',
-          'type': 'promo',
-          'isRead': 1,
-        },
-      ];
-      _isLoading = false;
-    });
+      setState(() {
+        _isLoading = false;
+        _errorMessage = res.message.isNotEmpty
+            ? res.message
+            : 'Unable to load notifications.';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'Unable to connect to notifications service.';
+      });
+    }
   }
 
   Future<void> _markRead(int id) async {
-    await ApiService().markNotificationRead(id);
+    final res = await ApiService().markNotificationRead(id);
+    if (!mounted || !res.success) return;
     setState(() {
       final item = _notifications.firstWhere((n) => n['id'] == id, orElse: () => null);
       if (item != null) item['isRead'] = 1;
@@ -135,6 +126,28 @@ class _NotificationsSheetState extends State<NotificationsSheet> {
               padding: EdgeInsets.all(40),
               child: Center(
                 child: CircularProgressIndicator(color: AppColors.primary),
+              ),
+            )
+          else if (_errorMessage != null && _notifications.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.cloud_off_outlined, size: 36, color: AppColors.textMuted),
+                  const SizedBox(height: 8),
+                  Text(
+                    _errorMessage!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: AppColors.textSecondary, fontSize: 12.5),
+                  ),
+                  const SizedBox(height: 10),
+                  ElevatedButton(
+                    onPressed: _loadNotifications,
+                    style: ElevatedButton.styleFrom(backgroundColor: AppColors.primary),
+                    child: const Text('Retry', style: TextStyle(color: Colors.white)),
+                  ),
+                ],
               ),
             )
           else if (_notifications.isEmpty)

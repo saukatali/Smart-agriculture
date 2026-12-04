@@ -61,13 +61,14 @@ class _AdminControlCenterScreenState extends State<AdminControlCenterScreen> {
   Future<void> _loadDashboard() async {
     try {
       final res = await ApiService().getAdminDashboard();
+      if (!mounted) return;
       if (res.success && res.data is Map && res.data['kpis'] != null) {
         final kpis = res.data['kpis'];
         setState(() {
           _kpis = [
             AdminMetric(
               title: 'GROSS MERCHANDISE',
-              value: kpis['grossMerchandiseValue']?.toString() ?? '₹84.2L',
+              value: kpis['grossMerchandiseValue']?.toString() ?? '₹0',
               subtext: kpis['gmvSubtitle']?.toString() ?? 'Across 4 hubs',
               icon: Icons.trending_up,
               isPositive: true,
@@ -138,41 +139,49 @@ class _AdminControlCenterScreenState extends State<AdminControlCenterScreen> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: const BoxDecoration(
-                                color: Color(0xFF86EFAC),
-                                shape: BoxShape.circle,
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: const BoxDecoration(
+                                  color: Color(0xFF86EFAC),
+                                  shape: BoxShape.circle,
+                                ),
                               ),
-                            ),
-                            const SizedBox(width: 6),
-                            const Text(
-                              'ALL SYSTEMS NORMAL',
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w700,
-                                color: Color(0xFF86EFAC),
-                                letterSpacing: 0.6,
+                              const SizedBox(width: 6),
+                              const Flexible(
+                                child: Text(
+                                  'ALL SYSTEMS NORMAL',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFF86EFAC),
+                                    letterSpacing: 0.6,
+                                  ),
+                                ),
                               ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 2),
-                        const Text(
-                          'Control Center',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w800,
-                            color: Colors.white,
+                            ],
                           ),
-                        ),
-                      ],
+                          const SizedBox(height: 2),
+                          const Text(
+                            'Control Center',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w800,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                     Container(
                       width: 32,
@@ -219,15 +228,20 @@ class _AdminControlCenterScreenState extends State<AdminControlCenterScreen> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Text(
-                              kpi.title,
-                              style: const TextStyle(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w700,
-                                color: AppColors.textMuted,
-                                letterSpacing: 0.4,
+                            Expanded(
+                              child: Text(
+                                kpi.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.textMuted,
+                                  letterSpacing: 0.4,
+                                ),
                               ),
                             ),
+                            const SizedBox(width: 4),
                             Icon(
                               kpi.icon,
                               size: 14,
@@ -237,6 +251,8 @@ class _AdminControlCenterScreenState extends State<AdminControlCenterScreen> {
                         ),
                         Text(
                           kpi.value,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w800,
@@ -264,14 +280,18 @@ class _AdminControlCenterScreenState extends State<AdminControlCenterScreen> {
                               ),
                               const SizedBox(width: 4),
                             ],
-                            Text(
-                              kpi.subtext,
-                              style: TextStyle(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w600,
-                                color: index == 0
-                                    ? AppColors.success
-                                    : AppColors.textSecondary,
+                            Expanded(
+                              child: Text(
+                                kpi.subtext,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: index == 0
+                                      ? AppColors.success
+                                      : AppColors.textSecondary,
+                                ),
                               ),
                             ),
                           ],

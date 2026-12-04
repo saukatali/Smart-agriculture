@@ -395,8 +395,7 @@ class OrderService:
             customerMobile=data.customerMobile,
         )
         db.add(new_order)
-        db.commit()
-        db.refresh(new_order)
+        db.flush()
 
         for itm in items_payload:
             order_item = OrderItem(
@@ -426,6 +425,7 @@ class OrderService:
         )
         db.add(notif)
         db.commit()
+        db.refresh(new_order)
 
         if not is_direct:
             OrderService.clear_cart(db, customer_id)

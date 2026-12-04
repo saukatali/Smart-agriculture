@@ -202,6 +202,15 @@ def test_legacy_migration_upgrade() -> None:
         preserved = conn.execute(text("SELECT `id`, `paymentId` FROM `payments` ORDER BY `id` ASC")).fetchall()
         assert len(preserved) == 2 and preserved[0][1] == "pay_dup_conflict" and preserved[1][1] == "pay_dup_conflict"
 
+    insp_dup = inspect(engine)
+    dup_unique_cols = {
+        idx["column_names"][0]
+        for idx in insp_dup.get_indexes("payments")
+        if idx.get("unique") and len(idx.get("column_names") or []) == 1
+    }
+    assert "refundId" in dup_unique_cols, "Non-conflicting Phase-1 refundId unique index should still apply!"
+    assert "paymentId" not in dup_unique_cols, "Conflicting paymentId unique index must stay blocked!"
+
     print(" -> Legacy pre-T005 schema upgrade, unique indexes & duplicate-stop guard (isolated): OK")
 
 

@@ -136,17 +136,23 @@ class PaymentService:
         if not order:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
 
-        existing_pid = (
+        conflict_other = (
             db.query(Payment)
-            .filter(Payment.paymentId == cleaned_payment_id)
-            .with_for_update()
+            .filter(Payment.paymentId == cleaned_payment_id, Payment.orderId != order_id)
             .first()
         )
-        if existing_pid and existing_pid.orderId != order_id:
+        if conflict_other:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Payment ID '{cleaned_payment_id}' is already associated with another order.",
             )
+
+        existing_pid = (
+            db.query(Payment)
+            .filter(Payment.paymentId == cleaned_payment_id, Payment.orderId == order_id)
+            .with_for_update()
+            .first()
+        )
 
         if (currency or "").strip().upper() != "INR":
             raise HTTPException(

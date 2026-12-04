@@ -28,48 +28,27 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   final TextEditingController _searchController = TextEditingController();
   int _cartCount = 0;
   String? _selectedCategorySlug;
+  String? _activeSearchQuery;
+  bool _isLoadingProducts = false;
 
-  List<CatalogProduct> _displayedProducts = [
-    const CatalogProduct(
-      name: 'Organic Tomatoes',
-      farmer: 'by Ramesh Patel',
-      price: '₹40 / kg',
-      badge: 'Organic',
-      badgeColor: AppColors.primarySurface,
-      badgeTextColor: AppColors.primary,
-      imageType: 'tomatoes',
+  List<CatalogProduct> _displayedProducts = [];
+  List<int> _productIds = [];
+  List<FarmerProfile> _farmersList = const [
+    FarmerProfile(
+      name: 'Ramesh Patel Farms',
+      initials: 'RP',
+      rating: 4.8,
+      reviewsCount: 120,
+      distance: '2.2 km away',
     ),
-    const CatalogProduct(
-      name: 'Fresh Potatoes',
-      farmer: 'by Suresh Desai',
-      price: '₹25 / kg',
-      badge: 'Fresh',
-      badgeColor: AppColors.badgeAmberBg,
-      badgeTextColor: AppColors.badgeAmberText,
-      imageType: 'potatoes',
-    ),
-    const CatalogProduct(
-      name: 'Basmati Rice',
-      farmer: 'by KisanSamaj',
-      price: '₹85 / kg',
-      badge: 'Grade A',
-      badgeColor: AppColors.primarySurface,
-      badgeTextColor: AppColors.primary,
-      imageType: 'rice',
-    ),
-    const CatalogProduct(
-      name: 'Groundnuts',
-      farmer: 'by Dhanyadnya',
-      price: '₹60 / kg',
-      badge: 'New Crop',
-      badgeColor: AppColors.badgeAmberBg,
-      badgeTextColor: AppColors.badgeAmberText,
-      imageType: 'groundnuts',
+    FarmerProfile(
+      name: 'Suresh Desai Organics',
+      initials: 'SD',
+      rating: 4.6,
+      reviewsCount: 84,
+      distance: '4.5 km away',
     ),
   ];
-
-  // Map product IDs for API calls
-  List<int> _productIds = [4, 5, 6, 7];
 
   final List<CategoryItem> _categories = const [
     CategoryItem(
@@ -98,12 +77,14 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   void initState() {
     super.initState();
     _loadMarketplace();
+    _loadNearbyFarmers();
     _updateCartCount();
   }
 
   Future<void> _updateCartCount() async {
     try {
       final res = await ApiService().getCart();
+      if (!mounted) return;
       if (res.success && res.data is Map && res.data['items'] != null) {
         final items = res.data['items'] as List<dynamic>;
         setState(() => _cartCount = items.length);
@@ -111,26 +92,26 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
     } catch (_) {}
   }
 
-  Future<void> _loadMarketplace({String? categoryId, String? search}) async {
+  Future<void> _loadNearbyFarmers() async {
     try {
-      final res = await ApiService().getCustomerProducts(categoryId: categoryId, search: search);
-      if (res.success && res.data is Map && res.data['products'] != null) {
-        final prods = res.data['products'] as List<dynamic>;
-        if (prods.isNotEmpty) {
+      final res = await ApiService().getNearbyFarmers();
+      if (!mounted) return;
+      if (res.success && res.data is Map && res.data['farmers'] is List) {
+        final raw = res.data['farmers'] as List<dynamic>;
+        if (raw.isNotEmpty) {
           setState(() {
-            _productIds = prods.map((p) => p['id'] as int).toList();
-            _displayedProducts = prods.map((p) {
-              final price = p['pricePerKg'] ?? 0;
-              final unit = p['unit'] ?? 'kg';
-              final farmer = p['farmerName'] ?? p['farmName'] ?? 'Local Farmer';
-              return CatalogProduct(
-                name: p['name']?.toString() ?? 'Produce',
-                farmer: 'by $farmer',
-                price: '₹$price / $unit',
-                badge: p['qualityGrade']?.toString() ?? 'Fresh',
-                badgeColor: AppColors.primarySurface,
-                badgeTextColor: AppColors.primary,
-                imageType: (p['imageUrl'] ?? p['image_url'] ?? p['primaryImage'] ?? 'tomatoes').toString(),
+            _farmersList = raw.whereType<Map>().map((f) {
+              final farmName = (f['farmName'] ?? f['farmerName'] ?? 'Local Farm').toString();
+              final words = farmName.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+              final initials = words.length >= 2
+                  ? '${words[0][0]}${words[1][0]}'.toUpperCase()
+                  : (words.isNotEmpty ? words[0][0].toUpperCase() : 'AF');
+              return FarmerProfile(
+                name: farmName,
+                initials: initials,
+                rating: double.tryParse((f['rating'] ?? 4.8).toString()) ?? 4.8,
+                reviewsCount: int.tryParse((f['reviewsCount'] ?? 0).toString()) ?? 0,
+                distance: (f['distance'] ?? f['farmLocation'] ?? 'Nearby').toString(),
               );
             }).toList();
           });
@@ -139,9 +120,52 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
     } catch (_) {}
   }
 
-  Future<void> _addToCart(int productId, String name) async {
+  Future<void> _loadMarketplace({String? categoryId, String? search}) async {
+    if (mounted) {
+      setState(() {
+        _isLoadingProducts = true;
+        _activeSearchQuery = (search != null && search.trim().isNotEmpty) ? search.trim() : null;
+      });
+    }
+    try {
+      final res = await ApiService().getCustomerProducts(categoryId: categoryId, search: search);
+      if (!mounted) return;
+      if (res.success && res.data is Map && res.data['products'] is List) {
+        final prods = res.data['products'] as List<dynamic>;
+        setState(() {
+          _isLoadingProducts = false;
+          _productIds = prods
+              .whereType<Map>()
+              .map((p) => int.tryParse(p['id']?.toString() ?? '') ?? 0)
+              .where((id) => id > 0)
+              .toList();
+          _displayedProducts = prods.whereType<Map>().map((p) {
+            final price = p['pricePerKg'] ?? 0;
+            final unit = p['unit'] ?? 'kg';
+            final farmer = p['farmerName'] ?? p['farmName'] ?? 'Local Farmer';
+            return CatalogProduct(
+              name: p['name']?.toString() ?? 'Produce',
+              farmer: 'by $farmer',
+              price: '₹$price / $unit',
+              badge: p['qualityGrade']?.toString() ?? 'Fresh',
+              badgeColor: AppColors.primarySurface,
+              badgeTextColor: AppColors.primary,
+              imageType: (p['imageUrl'] ?? p['image_url'] ?? p['primaryImage'] ?? 'tomatoes').toString(),
+            );
+          }).toList();
+        });
+        return;
+      }
+    } catch (_) {}
+    if (mounted) {
+      setState(() => _isLoadingProducts = false);
+    }
+  }
+
+  Future<bool> _addToCart(int productId, String name) async {
     try {
       final res = await ApiService().addToCart(productId, quantity: 1);
+      if (!mounted) return res.success;
       if (res.success) {
         await _updateCartCount();
         if (mounted) {
@@ -154,13 +178,23 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
             ),
           );
         }
+        return true;
       }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(res.message.isNotEmpty ? res.message : 'Unable to add item to cart.'),
+          backgroundColor: Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return false;
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Failed: $e'), backgroundColor: Colors.redAccent),
         );
       }
+      return false;
     }
   }
 
@@ -276,23 +310,6 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
       ),
     );
   }
-
-  final List<FarmerProfile> _nearbyFarmers = const [
-    FarmerProfile(
-      name: 'Ramesh Patel Farms',
-      initials: 'RP',
-      rating: 4.8,
-      reviewsCount: 120,
-      distance: '2.2 km away',
-    ),
-    FarmerProfile(
-      name: 'Suresh Desai Organics',
-      initials: 'SD',
-      rating: 4.6,
-      reviewsCount: 84,
-      distance: '4.5 km away',
-    ),
-  ];
 
   @override
   void dispose() {
@@ -568,15 +585,17 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                           ),
                           const SizedBox(height: 10),
                           InkWell(
-                            onTap: () {
-                              _addToCart(1, 'Premium Organic Wheat');
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text('🎉 10% Discount applied on Organic Wheat! Added to Cart.'),
-                                  backgroundColor: AppColors.primary,
-                                  behavior: SnackBarBehavior.floating,
-                                ),
+                            onTap: () async {
+                              final wheatIdx = _displayedProducts.indexWhere(
+                                (p) => p.name.toLowerCase().contains('wheat'),
                               );
+                              final wheatId = (wheatIdx >= 0 && wheatIdx < _productIds.length)
+                                  ? _productIds[wheatIdx]
+                                  : 1;
+                              final wheatName = wheatIdx >= 0
+                                  ? _displayedProducts[wheatIdx].name
+                                  : 'Premium Organic Wheat';
+                              await _addToCart(wheatId, wheatName);
                             },
                             borderRadius: BorderRadius.circular(20),
                             child: Container(
@@ -732,8 +751,48 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
               ),
               const SizedBox(height: 10),
 
-              // 2x2 Grid of Product Cards
-              GridView.builder(
+              // 2x2 Grid of Product Cards / Loading / Empty
+              if (_isLoadingProducts && _displayedProducts.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 28),
+                  child: Center(
+                    child: CircularProgressIndicator(color: AppColors.primary),
+                  ),
+                )
+              else if (_displayedProducts.isEmpty)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: AppColors.border),
+                  ),
+                  child: Column(
+                    children: [
+                      const Icon(Icons.eco_outlined, size: 32, color: AppColors.textMuted),
+                      const SizedBox(height: 8),
+                      Text(
+                        _activeSearchQuery != null
+                            ? 'No products matched "$_activeSearchQuery".'
+                            : 'No products listed in this category yet.',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                      ),
+                      const SizedBox(height: 10),
+                      OutlinedButton(
+                        onPressed: () {
+                          _searchController.clear();
+                          setState(() => _selectedCategorySlug = null);
+                          _loadMarketplace();
+                        },
+                        child: const Text('Show All Produce'),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                GridView.builder(
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
                 gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
@@ -816,14 +875,19 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Text(
-                              p.price,
-                              style: const TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w800,
-                                color: AppColors.primary,
+                            Expanded(
+                              child: Text(
+                                p.price,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
+                                  color: AppColors.primary,
+                                ),
                               ),
                             ),
+                            const SizedBox(width: 6),
                             InkWell(
                               onTap: () => _addToCart(pId, p.name),
                               borderRadius: BorderRadius.circular(6),
@@ -878,7 +942,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
               ),
               const SizedBox(height: 8),
 
-              ..._nearbyFarmers.map((farmer) {
+              ..._farmersList.map((farmer) {
                 return Container(
                   margin: const EdgeInsets.only(bottom: 8),
                   padding: const EdgeInsets.all(10),

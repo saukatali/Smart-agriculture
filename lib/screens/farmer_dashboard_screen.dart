@@ -75,6 +75,7 @@ class _FarmerDashboardScreenState extends State<FarmerDashboardScreen> {
   Future<void> _loadDashboardData() async {
     try {
       final res = await ApiService().getFarmerDashboard();
+      if (!mounted) return;
       if (res.success && res.data is Map) {
         final stats = res.data['stats'];
         final history = res.data['salesHistory'] as List<dynamic>?;
@@ -84,7 +85,7 @@ class _FarmerDashboardScreenState extends State<FarmerDashboardScreen> {
           if (stats != null) {
             _totalSales = stats['totalRevenue']?.toString() ?? _totalSales;
             _productsCount = stats['activeListings']?.toString() ?? _productsCount;
-            _pendingOrders = '${stats['pendingOrders'] ?? 5} Orders';
+            _pendingOrders = '${stats['pendingOrders'] ?? 0} Orders';
             if (stats['farmer'] != null && stats['farmer']['name'] != null) {
               _farmerName = stats['farmer']['name'].toString();
             }
@@ -100,7 +101,7 @@ class _FarmerDashboardScreenState extends State<FarmerDashboardScreen> {
             }).toList();
           }
 
-          if (products != null && products.isNotEmpty) {
+          if (products != null) {
             _trendingCrops = products.take(5).map((p) {
               final price = p['pricePerKg'] ?? 0;
               final unit = p['unit'] ?? 'kg';
@@ -139,38 +140,44 @@ class _FarmerDashboardScreenState extends State<FarmerDashboardScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'DASHBOARD',
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              color: AppColors.primary,
-                              letterSpacing: 0.8,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Row(
-                            children: [
-                              Text(
-                                'Namaste, $_farmerName!',
-                                style: const TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w700,
-                                  color: AppColors.textPrimary,
-                                ),
-                              ),
-                              const SizedBox(width: 5),
-                              const Icon(
-                                Icons.check_circle,
-                                size: 16,
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'DASHBOARD',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
                                 color: AppColors.primary,
+                                letterSpacing: 0.8,
                               ),
-                            ],
-                          ),
-                        ],
+                            ),
+                            const SizedBox(height: 2),
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    'Namaste, $_farmerName!',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppColors.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                                const Icon(
+                                  Icons.check_circle,
+                                  size: 16,
+                                  color: AppColors.primary,
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
                     ],
                   ),
@@ -460,27 +467,30 @@ class _FarmerDashboardScreenState extends State<FarmerDashboardScreen> {
                         const Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Weekly Sales Overview',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w700,
-                                    color: AppColors.textPrimary,
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Weekly Sales Overview',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppColors.textPrimary,
+                                    ),
                                   ),
-                                ),
-                                SizedBox(height: 2),
-                                Text(
-                                  'Performance across last 7 days',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    color: AppColors.textSecondary,
+                                  SizedBox(height: 2),
+                                  Text(
+                                    'Performance across last 7 days',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      color: AppColors.textSecondary,
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
+                            SizedBox(width: 8),
                             Text(
                               '₹2,840 this week',
                               style: TextStyle(
@@ -530,7 +540,23 @@ class _FarmerDashboardScreenState extends State<FarmerDashboardScreen> {
                   const SizedBox(height: 10),
 
                   // Trending Crop List Items
-                  ...List.generate(_trendingCrops.length, (index) {
+                  if (_trendingCrops.isEmpty)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: AppColors.border),
+                      ),
+                      child: const Text(
+                        'No products listed yet. Tap Add Product above to publish produce.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                      ),
+                    )
+                  else
+                    ...List.generate(_trendingCrops.length, (index) {
                     final crop = _trendingCrops[index];
                     return Container(
                       margin: const EdgeInsets.only(bottom: 8),

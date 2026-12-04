@@ -267,8 +267,14 @@ class _AddProductSheetState extends State<AddProductSheet> {
                           const SizedBox(height: 4),
                           TextFormField(
                             controller: _priceController,
-                            keyboardType: TextInputType.number,
-                            validator: (v) => v == null || v.trim().isEmpty ? 'Enter price' : null,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            validator: (v) {
+                              final parsed = double.tryParse((v ?? '').trim());
+                              if (parsed == null || parsed <= 0) {
+                                return 'Enter valid price';
+                              }
+                              return null;
+                            },
                             decoration: InputDecoration(
                               hintText: 'e.g. 40',
                               hintStyle: const TextStyle(fontSize: 12, color: AppColors.textMuted),
@@ -290,8 +296,14 @@ class _AddProductSheetState extends State<AddProductSheet> {
                           const SizedBox(height: 4),
                           TextFormField(
                             controller: _quantityController,
-                            keyboardType: TextInputType.number,
-                            validator: (v) => v == null || v.trim().isEmpty ? 'Enter qty' : null,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            validator: (v) {
+                              final parsed = double.tryParse((v ?? '').trim());
+                              if (parsed == null || parsed <= 0) {
+                                return 'Enter valid qty';
+                              }
+                              return null;
+                            },
                             decoration: InputDecoration(
                               hintText: 'e.g. 100',
                               hintStyle: const TextStyle(fontSize: 12, color: AppColors.textMuted),

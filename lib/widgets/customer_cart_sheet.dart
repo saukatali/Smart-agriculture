@@ -38,6 +38,7 @@ class CustomerCartSheet extends StatefulWidget {
 class _CustomerCartSheetState extends State<CustomerCartSheet> {
   bool _isLoading = true;
   bool _isCheckingOut = false;
+  String? _loadError;
   List<dynamic> _cartItems = [];
   double _totalAmount = 0;
   String _paymentMethod = 'COD';
@@ -72,66 +73,77 @@ class _CustomerCartSheetState extends State<CustomerCartSheet> {
   }
 
   Future<void> _loadCart() async {
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _loadError = null;
+    });
     try {
       final res = await ApiService().getCart();
+      if (!mounted) return;
       if (res.success && res.data is Map && res.data['items'] != null) {
         setState(() {
           _cartItems = res.data['items'] as List<dynamic>;
           _totalAmount = double.tryParse(res.data['totalAmount'].toString()) ?? 0;
           _isLoading = false;
+          _loadError = null;
         });
         return;
       }
-    } catch (_) {}
-
-    // Fallback if offline
-    setState(() {
-      _cartItems = [
-        {
-          'id': 1,
-          'productName': 'Organic Tomatoes',
-          'price': 40.0,
-          'quantity': 2.0,
-          'unit': 'kg',
-          'farmerName': 'Ramesh Patel',
-          'primaryImage': 'tomatoes',
-        },
-        {
-          'id': 2,
-          'productName': 'Basmati Rice',
-          'price': 85.0,
-          'quantity': 5.0,
-          'unit': 'kg',
-          'farmerName': 'KisanSamaj',
-          'primaryImage': 'rice',
-        },
-      ];
-      _totalAmount = 505.0;
-      _isLoading = false;
-    });
+      setState(() {
+        _isLoading = false;
+        _loadError = res.message.isNotEmpty
+            ? res.message
+            : 'Unable to load your shopping cart.';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _loadError = 'Unable to connect to cart service ($e).';
+      });
+    }
   }
 
   Future<void> _updateQty(int cartItemId, double newQty) async {
     try {
       final res = await ApiService().updateCartItem(cartItemId, newQty);
+      if (!mounted) return;
       if (res.success && res.data is Map) {
         setState(() {
           _cartItems = res.data['items'] as List<dynamic>;
           _totalAmount = double.tryParse(res.data['totalAmount'].toString()) ?? 0;
         });
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(res.message.isNotEmpty ? res.message : 'Unable to update cart quantity.'),
+            backgroundColor: Colors.redAccent,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
       }
     } catch (_) {}
   }
 
   Future<void> _checkout() async {
     if (_cartItems.isEmpty) return;
+    final trimmedAddress = _addressController.text.trim();
+    if (trimmedAddress.length < 4) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please enter a valid delivery address.'),
+          backgroundColor: Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
 
     setState(() => _isCheckingOut = true);
 
     try {
       final res = await ApiService().checkout(
-        deliveryAddress: _addressController.text.trim(),
+        deliveryAddress: trimmedAddress,
         paymentMethod: _paymentMethod,
         customerName: (_customerContactName != null && _customerContactName!.isNotEmpty)
             ? _customerContactName!
@@ -146,6 +158,10 @@ class _CustomerCartSheetState extends State<CustomerCartSheet> {
         final orderNumber = res.data?['order']?['orderNumber'] ?? 'ORD-SUCCESS';
         final serverPaymentStatus =
             (res.data?['order']?['paymentStatus'] ?? 'pending').toString();
+        final confirmedTotal = double.tryParse(
+              res.data?['order']?['totalAmount']?.toString() ?? '',
+            ) ??
+            _totalAmount;
         if (mounted) {
           final navigator = Navigator.of(context);
           Navigator.pop(context);
@@ -167,11 +183,11 @@ class _CustomerCartSheetState extends State<CustomerCartSheet> {
                   Text('Your order $orderNumber has been placed into MySQL database.'),
                   const SizedBox(height: 8),
                   Text(
-                    'Total Amount: ₹${_totalAmount.toStringAsFixed(0)} ($_paymentMethod)',
+                    'Total Amount: ₹${confirmedTotal.toStringAsFixed(0)} ($_paymentMethod)',
                     style: const TextStyle(fontWeight: FontWeight.w700, color: AppColors.primary),
                   ),
                   const SizedBox(height: 4),
-                  Text('Delivery to: ${_addressController.text.trim()}', style: const TextStyle(fontSize: 11)),
+                  Text('Delivery to: $trimmedAddress', style: const TextStyle(fontSize: 11)),
                   if (_paymentMethod.toUpperCase() != 'COD') ...[
                     const SizedBox(height: 6),
                     Text(
@@ -292,6 +308,32 @@ class _CustomerCartSheetState extends State<CustomerCartSheet> {
           if (_isLoading)
             const Expanded(
               child: Center(child: CircularProgressIndicator(color: AppColors.primary)),
+            )
+          else if (_loadError != null && _cartItems.isEmpty)
+            Expanded(
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.cloud_off_outlined, size: 42, color: AppColors.textMuted),
+                      const SizedBox(height: 10),
+                      Text(
+                        _loadError!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 13, color: AppColors.textSecondary),
+                      ),
+                      const SizedBox(height: 12),
+                      ElevatedButton(
+                        onPressed: _loadCart,
+                        style: ElevatedButton.styleFrom(backgroundColor: AppColors.primary),
+                        child: const Text('Retry', style: TextStyle(color: Colors.white)),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             )
           else if (_cartItems.isEmpty)
             const Expanded(
@@ -419,11 +461,13 @@ class _CustomerCartSheetState extends State<CustomerCartSheet> {
                   ),
                   const SizedBox(height: 8),
 
-                  // Payment method radio
-                  Row(
+                  // Payment method choice chips (Wrap avoids narrow-screen overflow)
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       const Text('Payment: ', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
-                      const SizedBox(width: 6),
                       ChoiceChip(
                         label: const Text('Cash on Delivery (COD)', style: TextStyle(fontSize: 10.5)),
                         selected: _paymentMethod == 'COD',
@@ -432,7 +476,6 @@ class _CustomerCartSheetState extends State<CustomerCartSheet> {
                           if (val) setState(() => _paymentMethod = 'COD');
                         },
                       ),
-                      const SizedBox(width: 6),
                       ChoiceChip(
                         label: const Text('UPI', style: TextStyle(fontSize: 10.5)),
                         selected: _paymentMethod == 'UPI',

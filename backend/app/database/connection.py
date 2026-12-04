@@ -265,8 +265,16 @@ def ensure_order_tracking_columns(target_engine=engine) -> None:
                 },
             )
             unique_cols = _get_single_column_unique_indexes(conn, "payments")
-            _ensure_unique_column_index(conn, "payments", "paymentId", "uq_payments_paymentId", unique_cols)
             _ensure_unique_column_index(conn, "payments", "refundId", "uq_payments_refundId", unique_cols)
+
+    # Phase 2: Validate and apply `uq_payments_paymentId` separately so legacy
+    # duplicate `paymentId` rows never roll back non-conflicting upgrades above,
+    # while still stopping safely without modifying/deleting existing rows.
+    with target_engine.begin() as conn:
+        payment_cols = _get_table_columns(conn, "payments")
+        if payment_cols:
+            unique_cols = _get_single_column_unique_indexes(conn, "payments")
+            _ensure_unique_column_index(conn, "payments", "paymentId", "uq_payments_paymentId", unique_cols)
 
 
 def check_db_connection() -> bool:

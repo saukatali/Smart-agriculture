@@ -114,6 +114,7 @@ class _ModerationSheet extends StatefulWidget {
 
 class _ModerationSheetState extends State<_ModerationSheet> {
   bool _isLoading = true;
+  String? _errorMessage;
   List<dynamic> _reports = [];
 
   @override
@@ -123,57 +124,56 @@ class _ModerationSheetState extends State<_ModerationSheet> {
   }
 
   Future<void> _load() async {
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+    });
     try {
       final res = await ApiService().getAdminDashboard();
+      if (!mounted) return;
       if (res.success && res.data is Map && res.data['moderation'] != null) {
         setState(() {
           _reports = res.data['moderation'] as List<dynamic>;
           _isLoading = false;
+          _errorMessage = null;
         });
         return;
       }
-    } catch (_) {}
-
-    setState(() {
-      _reports = [
-        {
-          'id': 1,
-          'userName': 'KisanSamaj AgroTrader',
-          'userRole': 'Farmer',
-          'reason': 'Bulk unverified pricing claim for cotton shipment',
-          'status': 'Pending Review',
-        },
-        {
-          'id': 2,
-          'userName': 'Express Agrologistics #4',
-          'userRole': 'Logistics',
-          'reason': 'Delivery delay dispute for perishable produce',
-          'status': 'Pending Review',
-        },
-        {
-          'id': 3,
-          'userName': 'City Organics Retail',
-          'userRole': 'Customer',
-          'reason': 'Payment settlement inquiry on batch delivery',
-          'status': 'Pending Review',
-        },
-      ];
-      _isLoading = false;
-    });
+      setState(() {
+        _isLoading = false;
+        _errorMessage = res.message.isNotEmpty
+            ? res.message
+            : 'Unable to load moderation queue.';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'Unable to connect to moderation queue.';
+      });
+    }
   }
 
   Future<void> _resolve(int id) async {
-    await ApiService().resolveModerationReport(id, status: 'Resolved');
+    final res = await ApiService().resolveModerationReport(id, status: 'Resolved');
+    if (!mounted) return;
+    if (!res.success) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(res.message.isNotEmpty ? res.message : 'Failed to resolve report.'),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+      return;
+    }
     setState(() {
       final r = _reports.firstWhere((item) => item['id'] == id, orElse: () => null);
       if (r != null) r['status'] = 'Resolved';
     });
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Report resolved and logged.'), backgroundColor: AppColors.primary),
-      );
-      widget.onUpdated?.call();
-    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Report resolved and logged.'), backgroundColor: AppColors.primary),
+    );
+    widget.onUpdated?.call();
   }
 
   @override
@@ -213,6 +213,21 @@ class _ModerationSheetState extends State<_ModerationSheet> {
           const Divider(height: 1),
           if (_isLoading)
             const Expanded(child: Center(child: CircularProgressIndicator(color: AppColors.primary)))
+          else if (_errorMessage != null && _reports.isEmpty)
+            Expanded(
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(_errorMessage!, style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary)),
+                    const SizedBox(height: 10),
+                    ElevatedButton(onPressed: _load, style: ElevatedButton.styleFrom(backgroundColor: AppColors.primary), child: const Text('Retry', style: TextStyle(color: Colors.white))),
+                  ],
+                ),
+              ),
+            )
+          else if (_reports.isEmpty)
+            const Expanded(child: Center(child: Text('No pending moderation reports.', style: TextStyle(color: AppColors.textSecondary))))
           else
             Expanded(
               child: ListView.separated(
@@ -300,6 +315,7 @@ class _SupplierSheet extends StatefulWidget {
 
 class _SupplierSheetState extends State<_SupplierSheet> {
   bool _isLoading = true;
+  String? _errorMessage;
   List<dynamic> _suppliers = [];
 
   @override
@@ -309,47 +325,48 @@ class _SupplierSheetState extends State<_SupplierSheet> {
   }
 
   Future<void> _load() async {
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+    });
     try {
       final res = await ApiService().getAdminDashboard();
+      if (!mounted) return;
       if (res.success && res.data is Map && res.data['compliance'] != null) {
         setState(() {
           _suppliers = res.data['compliance'] as List<dynamic>;
           _isLoading = false;
+          _errorMessage = null;
         });
         return;
       }
-    } catch (_) {}
-
-    setState(() {
-      _suppliers = [
-        {
-          'id': 1,
-          'supplierName': 'Ramesh Patel Organic Farms',
-          'certificationType': 'NPOP India Organic',
-          'status': 'Due for Renewal',
-          'renewalDate': 'Expires in 14 days',
-        },
-        {
-          'id': 2,
-          'supplierName': 'Gujarat Bio Fertilizer Co.',
-          'certificationType': 'ISO 22000 Food Safety',
-          'status': 'Due for Renewal',
-          'renewalDate': 'Expires in 21 days',
-        },
-        {
-          'id': 3,
-          'supplierName': 'Surat Agro Greens Hub',
-          'certificationType': 'FSSAI Central License',
-          'status': 'Valid',
-          'renewalDate': 'Active until Nov 2027',
-        },
-      ];
-      _isLoading = false;
-    });
+      setState(() {
+        _isLoading = false;
+        _errorMessage = res.message.isNotEmpty
+            ? res.message
+            : 'Unable to load supplier compliance records.';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'Unable to connect to supplier compliance service.';
+      });
+    }
   }
 
   Future<void> _renew(int id) async {
-    await ApiService().renewSupplierCompliance(id);
+    final res = await ApiService().renewSupplierCompliance(id);
+    if (!mounted) return;
+    if (!res.success) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(res.message.isNotEmpty ? res.message : 'Failed to renew compliance.'),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+      return;
+    }
     setState(() {
       final s = _suppliers.firstWhere((item) => item['id'] == id, orElse: () => null);
       if (s != null) {
@@ -357,12 +374,10 @@ class _SupplierSheetState extends State<_SupplierSheet> {
         s['renewalDate'] = 'Active until Nov 2027';
       }
     });
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Supplier certification renewed!'), backgroundColor: AppColors.primary),
-      );
-      widget.onUpdated?.call();
-    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Supplier certification renewed!'), backgroundColor: AppColors.primary),
+    );
+    widget.onUpdated?.call();
   }
 
   @override
@@ -402,6 +417,21 @@ class _SupplierSheetState extends State<_SupplierSheet> {
           const Divider(height: 1),
           if (_isLoading)
             const Expanded(child: Center(child: CircularProgressIndicator(color: AppColors.primary)))
+          else if (_errorMessage != null && _suppliers.isEmpty)
+            Expanded(
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(_errorMessage!, style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary)),
+                    const SizedBox(height: 10),
+                    ElevatedButton(onPressed: _load, style: ElevatedButton.styleFrom(backgroundColor: AppColors.primary), child: const Text('Retry', style: TextStyle(color: Colors.white))),
+                  ],
+                ),
+              ),
+            )
+          else if (_suppliers.isEmpty)
+            const Expanded(child: Center(child: Text('No supplier compliance records.', style: TextStyle(color: AppColors.textSecondary))))
           else
             Expanded(
               child: ListView.separated(

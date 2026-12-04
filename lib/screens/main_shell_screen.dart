@@ -145,9 +145,13 @@ class _MainShellScreenState extends State<MainShellScreen> {
       _navIndex = index;
       switch (index) {
         case 0:
-          _currentView = _activeRole == AppRole.customer
-              ? AppView.customerHome
-              : AppView.farmerDashboard;
+          if (_activeRole == AppRole.customer) {
+            _currentView = AppView.customerHome;
+          } else if (_activeRole == AppRole.admin) {
+            _currentView = AppView.adminControlCenter;
+          } else {
+            _currentView = AppView.farmerDashboard;
+          }
           break;
         case 1:
           _currentView = AppView.customerHome;
